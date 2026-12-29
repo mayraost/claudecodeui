@@ -878,21 +878,44 @@ test('AcpProvider supports HTTP MCP with serverUrl and Antigravity session sync/
       offset: 0,
     });
     assert.equal(forkedHistory.messages.filter((m) => m.kind === 'text' && m.role === 'user').length, 2);
+    const forkedUsage = forkedHistory.tokenUsage as { inputTokens?: number; outputTokens?: number } | undefined;
+    assert.equal(forkedUsage?.inputTokens, 200);
+    assert.equal(forkedUsage?.outputTokens, 50);
 
     // Clear context keeps history from brain transcript too.
     assert.deepEqual(await sessionsService.clearSessionContext('conv-1'), { sessionId: 'conv-1', cleared: true });
     const clearedHistory = await sessionsService.fetchHistory('conv-1');
     assert.equal(clearedHistory.messages.at(-1)?.contextCleared, true);
 
-    // Fork backfill sync populates null jsonl_path via synchronizer when needed.
-    sessionsDb.createAppSession('app-null-path', 'antigravity', workspace, 'App session');
-    sessionsDb.assignProviderSessionId('app-null-path', 'conv-1');
-    // Un-supersede conv-1 after clear for this sync backfill check.
-    const { antigravity } = await import('@/modules/providers/provider.registry.js').then((m) => ({
-      antigravity: m.providerRegistry.resolveProvider('antigravity'),
-    }));
-    const syncSpy = await antigravity.sessionSynchronizer.synchronize();
-    assert.equal(syncSpy >= 0, true);
+    // High #3: Clearing an unindexed session (jsonl_path = null) before synchronizer runs
+    // must backfill superseded_provider_sessions.jsonl_path when synchronizer sees it.
+    const unindexedBrain = path.join(agyHome, 'brain', 'conv-unindexed', '.system_generated', 'logs', 'transcript.jsonl');
+    await fs.mkdir(path.dirname(unindexedBrain), { recursive: true });
+    await fs.writeFile(unindexedBrain, [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: '2026-12-28T23:30:00Z', content: 'before clear' }),
+      JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-12-28T23:30:05Z', content: 'answer before clear' }),
+    ].join('\n') + '\n', 'utf8');
+    const summaryDb2 = new DatabaseSync(path.join(agyHome, 'conversation_summaries.db'));
+    summaryDb2.prepare(`
+      INSERT INTO conversation_summaries (conversation_id, title, workspace_uris, step_count, last_modified_time, last_user_input_time, non_top_level)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      'conv-unindexed', 'Cleared early', JSON.stringify([`file://${workspace}`]), 2,
+      '2026-12-28 23:30:05.000+00:00', '2026-12-28 23:30:00.000+00:00', 0,
+    );
+    summaryDb2.close();
+
+    sessionsDb.createAppSession('app-clear-early', 'antigravity', workspace, 'Early clear');
+    sessionsDb.assignProviderSessionId('app-clear-early', 'conv-unindexed');
+    assert.deepEqual(await sessionsService.clearSessionContext('app-clear-early'), { sessionId: 'app-clear-early', cleared: true });
+    // Before sync: segment has null jsonlPath; after sync: synchronizer backfills superseded transcript path.
+    await synchronizer.synchronize();
+    assert.equal(sessionsDb.getSessionById('conv-unindexed'), null, 'superseded transcript must not become a separate session');
+    const restoredAfterSync = await sessionsService.fetchHistory('app-clear-early');
+    assert.deepEqual(
+      restoredAfterSync.messages.map((m) => m.content),
+      ['before clear', 'answer before clear', 'Context cleared'],
+    );
   } finally {
     closeConnection();
     if (prevDbPath === undefined) {

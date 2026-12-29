@@ -93,7 +93,7 @@ type AcpSteerOptions = {
 };
 
 type ActiveRun = {
-  client: AcpJsonRpcClient;
+  client: AcpJsonRpcClient | null;
   providerSessionId: string | null;
   cancel(): void;
   steer?(command: string, messageId: string, options?: AcpSteerOptions): Promise<boolean>;
@@ -183,11 +183,15 @@ function ensureWarmPoolExitHook(): void {
   });
 }
 
-async function acquireAcpSlot(preset: AcpProviderPreset, cwd: string): Promise<WarmAcpSlot> {
+async function acquireAcpSlot(
+  preset: AcpProviderPreset,
+  cwd: string,
+  options: { skipCache?: boolean; onSpawning?: (slot: WarmAcpSlot) => void } = {},
+): Promise<{ slot: WarmAcpSlot; reused: boolean }> {
   const warmCfg = getWarmConfig(preset);
   const fingerprint = computeWarmFingerprint(preset, warmCfg);
 
-  if (warmCfg) {
+  if (warmCfg && !options.skipCache) {
     ensureWarmPoolExitHook();
     const cached = warmSlots.get(preset);
     if (cached) {
@@ -195,14 +199,17 @@ async function acquireAcpSlot(preset: AcpProviderPreset, cwd: string): Promise<W
       clearWarmIdleTimer(cached);
       if (!cached.dead && !cached.child.killed && cached.child.stdin?.writable && cached.fingerprint === fingerprint) {
         cached.stderrTail = '';
-        return cached;
+        return { slot: cached, reused: true };
       }
       disposeWarmSlot(cached);
     }
   }
 
+  // Long-lived warm processes must not pin a deletable project workspace as OS cwd;
+  // each ACP session receives its explicit workspace cwd via session/new|resume|fork.
+  const spawnCwd = warmCfg ? os.homedir() : cwd;
   const child = (preset.spawnProcess ?? spawn)(preset.command(), preset.args, {
-    cwd,
+    cwd: spawnCwd,
     env: process.env,
     stdio: ['pipe', 'pipe', 'pipe'],
   });
@@ -218,6 +225,7 @@ async function acquireAcpSlot(preset: AcpProviderPreset, cwd: string): Promise<W
     onRequest: null,
     onExit: null,
   };
+  options.onSpawning?.(slot);
   // Always drain stderr so large OAuth URLs and progress logs never stall the pipe.
   child.stderr?.on('data', (chunk) => {
     slot.stderrTail = `${slot.stderrTail}${String(chunk)}`.slice(-2000);
@@ -244,7 +252,7 @@ async function acquireAcpSlot(preset: AcpProviderPreset, cwd: string): Promise<W
       clientCapabilities: { fs: { readTextFile: true, writeTextFile: true }, terminal: false },
       clientInfo: { name: 'CloudCLI', version: process.env.npm_package_version ?? '0.0.0' },
     }, 90_000);
-    return slot;
+    return { slot, reused: false };
   } catch (error) {
     disposeWarmSlot(slot);
     throw error;
@@ -489,9 +497,8 @@ export function createAcpRuntime(preset: AcpProviderPreset): IProviderRuntime {
         : (options.providerSessionId
           ? String(options.providerSessionId)
           : context.resolveProviderSessionId(options.sessionId as string | undefined) ?? '');
-      const slot = await acquireAcpSlot(preset, cwd);
-      const { child, client } = slot;
       const persistTranscript = preset.appendTranscript ?? appendTranscript;
+      let slot: WarmAcpSlot | null = null;
       let aborted = false;
       let failed = false;
       let processExitError: Error | null = null;
@@ -506,18 +513,18 @@ export function createAcpRuntime(preset: AcpProviderPreset): IProviderRuntime {
       };
       const runKey = appSessionId || runId;
       const active: ActiveRun = {
-        client,
+        client: null,
         providerSessionId: null,
         cancel() {
           aborted = true;
-          if (active.providerSessionId) {
+          if (slot && active.providerSessionId) {
             try {
-              client.notify('session/cancel', { sessionId: active.providerSessionId });
+              slot.client.notify('session/cancel', { sessionId: active.providerSessionId });
             } catch {
               // Stdin may already be closed when cancellation runs.
             }
           }
-          disposeWarmSlot(slot);
+          if (slot) disposeWarmSlot(slot);
           settleWake?.();
         },
       };
@@ -532,15 +539,6 @@ export function createAcpRuntime(preset: AcpProviderPreset): IProviderRuntime {
       let sawBackgroundWork = false;
       let continuationReplyEnded = false;
 
-      slot.onExit = (code, signal) => {
-        if (aborted) {
-          settleWake?.();
-          return;
-        }
-        processExitError = new Error(`ACP process exited (${code ?? signal ?? 'unknown'})`);
-        settleWake?.();
-      };
-
       const persist = (targetSessionId: string, message: NormalizedMessage): Promise<void> => {
         const writePromise = enqueueTranscriptWrite(targetSessionId, message, persistTranscript);
         runWritesTail = runWritesTail.then(() => writePromise.catch(recordAsyncError));
@@ -552,7 +550,7 @@ export function createAcpRuntime(preset: AcpProviderPreset): IProviderRuntime {
         return active.providerSessionId ? persist(active.providerSessionId, message) : Promise.resolve();
       };
 
-      const handlePermission = async (message: JsonRpcMessage, params: AnyRecord) => {
+      const handlePermission = async (client: AcpJsonRpcClient, message: JsonRpcMessage, params: AnyRecord) => {
         if (message.id === undefined) return;
         const optionsList = Array.isArray(params.options) ? params.options.map(record) : [];
         const allow = optionsList.find((entry) => entry.kind === 'allow_once' || entry.optionId === 'allow');
@@ -599,69 +597,128 @@ export function createAcpRuntime(preset: AcpProviderPreset): IProviderRuntime {
         }));
       };
 
-      slot.onRequest = (message: JsonRpcMessage) => {
-        const params = record(message.params);
-        if (message.method === 'session/update') {
-          const update = record(params.update) as AcpSessionUpdate;
-          const toolId = typeof update.toolCallId === 'string' ? update.toolCallId : null;
-          if (toolId && (update.sessionUpdate === 'tool_call' || update.status === 'pending' || update.status === 'in_progress')) {
-            pendingTools.add(toolId);
-          }
-          if (toolId && (update.status === 'completed' || update.status === 'failed')) pendingTools.delete(toolId);
-          if (update.sessionUpdate === 'usage_update') {
-            const updateUsage = record(update.usage);
-            contextBudget.current = {
-              used: Number(update.used ?? updateUsage.used ?? 0),
-              total: Number(update.size ?? updateUsage.size ?? updateUsage.contextWindow ?? 0),
-            };
-          }
-          if (sawBackgroundWork && update.sessionUpdate === 'usage_update') continuationReplyEnded = true;
-          if (sawBackgroundWork) settleWake?.();
-          for (const normalized of normalizeAcpUpdate(provider, appSessionId || sessionId, update)) {
-            void send(normalized).catch(recordAsyncError);
-          }
-          return;
-        }
-        if (message.method === 'session/request_permission') {
-          void handlePermission(message, params).catch(recordAsyncError);
-          return;
-        }
-        if (message.method === 'fs/read_text_file' && message.id !== undefined) {
-          let target: string;
-          try {
-            target = safeWorkspacePath(cwd, String(params.path ?? ''));
-          } catch (error) {
-            client.respondError(message.id, -32602, errorMessage(error));
+      const attachSlotHandlers = (targetSlot: WarmAcpSlot): void => {
+        const client = targetSlot.client;
+        active.client = client;
+        targetSlot.onExit = (code, signal) => {
+          if (aborted) {
+            settleWake?.();
             return;
           }
-          void readFile(target, 'utf8').then(
-            (content) => client.respond(message.id!, { content }),
-            (error) => client.respondError(message.id!, -32603, errorMessage(error)),
-          );
-          return;
-        }
-        if (message.method === 'fs/write_text_file' && message.id !== undefined) {
-          let target: string;
-          try {
-            target = safeWorkspacePath(cwd, String(params.path ?? ''));
-          } catch (error) {
-            client.respondError(message.id, -32602, errorMessage(error));
+          processExitError = new Error(`ACP process exited (${code ?? signal ?? 'unknown'})`);
+          settleWake?.();
+        };
+        targetSlot.onRequest = (message: JsonRpcMessage) => {
+          const params = record(message.params);
+          if (message.method === 'session/update') {
+            const update = record(params.update) as AcpSessionUpdate;
+            const toolId = typeof update.toolCallId === 'string' ? update.toolCallId : null;
+            if (toolId && (update.sessionUpdate === 'tool_call' || update.status === 'pending' || update.status === 'in_progress')) {
+              pendingTools.add(toolId);
+            }
+            if (toolId && (update.status === 'completed' || update.status === 'failed')) pendingTools.delete(toolId);
+            if (update.sessionUpdate === 'usage_update') {
+              const updateUsage = record(update.usage);
+              contextBudget.current = {
+                used: Number(update.used ?? updateUsage.used ?? 0),
+                total: Number(update.size ?? updateUsage.size ?? updateUsage.contextWindow ?? 0),
+              };
+            }
+            if (sawBackgroundWork && update.sessionUpdate === 'usage_update') continuationReplyEnded = true;
+            if (sawBackgroundWork) settleWake?.();
+            for (const normalized of normalizeAcpUpdate(provider, appSessionId || sessionId, update)) {
+              void send(normalized).catch(recordAsyncError);
+            }
             return;
           }
-          void writeFile(target, String(params.content ?? ''), 'utf8').then(
-            () => client.respond(message.id!, null),
-            (error) => client.respondError(message.id!, -32603, errorMessage(error)),
-          );
-          return;
-        }
-        if (message.id !== undefined) client.respondError(message.id, -32601, `Unsupported ACP request: ${message.method}`);
+          if (message.method === 'session/request_permission') {
+            void handlePermission(client, message, params).catch(recordAsyncError);
+            return;
+          }
+          if (message.method === 'fs/read_text_file' && message.id !== undefined) {
+            let target: string;
+            try {
+              target = safeWorkspacePath(cwd, String(params.path ?? ''));
+            } catch (error) {
+              client.respondError(message.id, -32602, errorMessage(error));
+              return;
+            }
+            void readFile(target, 'utf8').then(
+              (content) => client.respond(message.id!, { content }),
+              (error) => client.respondError(message.id!, -32603, errorMessage(error)),
+            );
+            return;
+          }
+          if (message.method === 'fs/write_text_file' && message.id !== undefined) {
+            let target: string;
+            try {
+              target = safeWorkspacePath(cwd, String(params.path ?? ''));
+            } catch (error) {
+              client.respondError(message.id, -32602, errorMessage(error));
+              return;
+            }
+            void writeFile(target, String(params.content ?? ''), 'utf8').then(
+              () => client.respond(message.id!, null),
+              (error) => client.respondError(message.id!, -32603, errorMessage(error)),
+            );
+            return;
+          }
+          if (message.id !== undefined) client.respondError(message.id, -32601, `Unsupported ACP request: ${message.method}`);
+        };
       };
 
       try {
-        const setup = await client.call(sessionId ? 'session/resume' : 'session/new', {
-          ...(sessionId ? { sessionId } : {}), cwd,
-          mcpServers: Array.isArray(options.mcpServers) ? options.mcpServers : [],
-        }, 120_000) as AcpSessionResult;
+        let acquired = await acquireAcpSlot(preset, cwd, {
+          onSpawning: (spawningSlot) => {
+            slot = spawningSlot;
+            active.client = spawningSlot.client;
+            if (aborted) disposeWarmSlot(spawningSlot);
+          },
+        });
+        slot = acquired.slot;
+        if (aborted) {
+          disposeWarmSlot(slot);
+          return;
+        }
+        attachSlotHandlers(slot);
+
+        const openSession = (targetClient: AcpJsonRpcClient) => targetClient.call(
+          sessionId ? 'session/resume' : 'session/new',
+          {
+            ...(sessionId ? { sessionId } : {}),
+            cwd,
+            mcpServers: Array.isArray(options.mcpServers) ? options.mcpServers : [],
+          },
+          120_000,
+        ) as Promise<AcpSessionResult>;
+
+        let setup: AcpSessionResult;
+        try {
+          setup = await openSession(slot.client);
+        } catch (openError) {
+          // If a cached warm process died right before reuse, respawn once cleanly.
+          const slotDied = slot.dead || slot.child.killed || !slot.child.stdin?.writable;
+          if (!acquired.reused || aborted || !slotDied) throw openError;
+          disposeWarmSlot(slot);
+          slot = null;
+          processExitError = null;
+          acquired = await acquireAcpSlot(preset, cwd, {
+            skipCache: true,
+            onSpawning: (spawningSlot) => {
+              slot = spawningSlot;
+              active.client = spawningSlot.client;
+              if (aborted) disposeWarmSlot(spawningSlot);
+            },
+          });
+          slot = acquired.slot;
+          if (aborted) {
+            disposeWarmSlot(slot);
+            return;
+          }
+          attachSlotHandlers(slot);
+          setup = await openSession(slot.client);
+        }
+        const client = slot.client;
         sessionId = setup.sessionId || sessionId;
         if (!sessionId) throw new Error('ACP agent did not return a sessionId');
         active.providerSessionId = sessionId;
@@ -831,12 +888,15 @@ export function createAcpRuntime(preset: AcpProviderPreset): IProviderRuntime {
         for (const [id, approval] of pendingApprovals) {
           if (approval.runId === runId) pendingApprovals.delete(id);
         }
-        await releaseAcpSlot(preset, slot, {
-          closeSessionId: sessionId || undefined,
-          keepAlive: !aborted && !failed && !asyncError && !processExitError,
-        }).catch(() => {
-          disposeWarmSlot(slot);
-        });
+        if (slot) {
+          const finishedSlot = slot;
+          await releaseAcpSlot(preset, finishedSlot, {
+            closeSessionId: sessionId || undefined,
+            keepAlive: !aborted && !failed && !asyncError && !processExitError,
+          }).catch(() => {
+            disposeWarmSlot(finishedSlot);
+          });
+        }
         if (!aborted) writer.send(createCompleteMessage({
           provider, sessionId: appSessionId || sessionId, exitCode: failed ? 1 : 0,
         }));
@@ -970,8 +1030,9 @@ export async function buildAcpPromptBlocks(
 }> {
   const images = normalizeImageDescriptors(options.images);
   const files = normalizeAttachmentDescriptors(options.files);
-  const promptText = appendFilesInputTag(command, files);
-  const blocks: AcpPromptBlock[] = [{ type: 'text', text: promptText }];
+  const allowedImages: ChatAttachmentDescriptor[] = [];
+  const allowedFiles: ChatAttachmentDescriptor[] = [];
+  const attachmentBlocks: AcpPromptBlock[] = [];
 
   for (const descriptor of images) {
     const mimeType = resolveImageMediaType(descriptor) ?? 'image/png';
@@ -982,7 +1043,8 @@ export async function buildAcpPromptBlocks(
       const canonicalPath = await realpath(resolvedPath);
       if (!isAllowedImageSourcePath(canonicalPath, cwd)) continue;
       const bytes = await readFile(canonicalPath);
-      blocks.push({ type: 'image', data: bytes.toString('base64'), mimeType });
+      allowedImages.push(descriptor);
+      attachmentBlocks.push({ type: 'image', data: bytes.toString('base64'), mimeType });
     } catch {
       // Skip unreadable attachment paths so the text prompt still goes through.
     }
@@ -994,11 +1056,12 @@ export async function buildAcpPromptBlocks(
     try {
       const canonicalPath = await realpath(resolvedPath);
       if (!isAllowedImageSourcePath(canonicalPath, cwd)) continue;
+      allowedFiles.push(descriptor);
       const bytes = await readFile(canonicalPath);
       const isBinary = bytes.includes(0) || bytes.length > MAX_EMBEDDED_RESOURCE_BYTES;
       const uri = pathToFileURL(canonicalPath).href;
       if (!isBinary) {
-        blocks.push({
+        attachmentBlocks.push({
           type: 'resource',
           resource: {
             uri,
@@ -1007,7 +1070,7 @@ export async function buildAcpPromptBlocks(
           },
         });
       } else {
-        blocks.push({
+        attachmentBlocks.push({
           type: 'resource_link',
           uri,
           name: descriptor.name || path.basename(canonicalPath),
@@ -1015,11 +1078,16 @@ export async function buildAcpPromptBlocks(
         });
       }
     } catch {
-      // Skip unreadable attachment paths; <files_input> still carries the reference.
+      // Skip unreadable attachment paths so disallowed/broken paths never leak into <files_input>.
     }
   }
 
-  return { blocks, images, files };
+  const promptText = appendFilesInputTag(command, allowedFiles);
+  return {
+    blocks: [{ type: 'text', text: promptText }, ...attachmentBlocks],
+    images: allowedImages,
+    files: allowedFiles,
+  };
 }
 
 /**
@@ -1032,14 +1100,28 @@ export async function forkAcpSession(
 ): Promise<string> {
   await preset.assertAvailable?.();
   const cwd = path.resolve(input.cwd || process.cwd());
-  const slot = await acquireAcpSlot(preset, cwd);
+  let acquired = await acquireAcpSlot(preset, cwd);
+  let slot = acquired.slot;
   let forkedSessionId = '';
   let succeeded = false;
   try {
-    const result = await slot.client.call('session/fork', {
-      sessionId: input.sessionId,
-      cwd,
-    }, 30_000) as AcpSessionResult | null;
+    let result: AcpSessionResult | null;
+    try {
+      result = await slot.client.call('session/fork', {
+        sessionId: input.sessionId,
+        cwd,
+      }, 30_000) as AcpSessionResult | null;
+    } catch (forkError) {
+      const slotDied = slot.dead || slot.child.killed || !slot.child.stdin?.writable;
+      if (!acquired.reused || !slotDied) throw forkError;
+      disposeWarmSlot(slot);
+      acquired = await acquireAcpSlot(preset, cwd, { skipCache: true });
+      slot = acquired.slot;
+      result = await slot.client.call('session/fork', {
+        sessionId: input.sessionId,
+        cwd,
+      }, 30_000) as AcpSessionResult | null;
+    }
     forkedSessionId = typeof result?.sessionId === 'string' ? result.sessionId.trim() : '';
     if (!forkedSessionId) {
       throw new Error(slot.stderrTail.trim() || 'ACP session/fork returned no sessionId');

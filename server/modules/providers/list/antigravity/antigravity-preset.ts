@@ -13,6 +13,7 @@ import { antigravityModelCache } from './antigravity-model-cache.js';
 export const ANTIGRAVITY_MINIMUM_VERSION = '1.5.12';
 
 const READ_ONLY_KINDS = new Set(['read', 'search', 'fetch', 'think']);
+const WORKSPACE_EDIT_KINDS = new Set(['edit', 'write', 'create', 'move', 'rename']);
 const PATH_KEYS = ['Path', 'path', 'TargetFile', 'file_path', 'Cwd', 'cwd'] as const;
 
 const record = (value: unknown): AnyRecord => (
@@ -61,8 +62,10 @@ export function shouldAutoApproveAcceptEdits({ params, cwd }: Pick<AcpPermission
     return !explicitCwd || isWithinWorkspace(cwd, explicitCwd);
   }
 
+  if (!WORKSPACE_EDIT_KINDS.has(kind)) return false;
+
   const paths = collectCandidatePaths(toolCall, rawInput);
-  return paths.every((p) => isWithinWorkspace(cwd, p));
+  return paths.length > 0 && paths.every((p) => isWithinWorkspace(cwd, p));
 }
 
 /** agy: env override → PATH → `~/.local/bin` (the official installer's target, missing from systemd's PATH). */

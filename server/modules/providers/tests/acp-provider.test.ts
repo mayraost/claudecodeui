@@ -1074,3 +1074,120 @@ test('ACP 1-slot warm process reuses initialized child, invalidates on config ch
     await rm(scratchHome, { recursive: true, force: true });
   }
 });
+
+test('ACP validation hardening: acceptEdits rejects empty/unknown tools, media filters disallowed paths, and initialize is abortable with error/complete frames', async () => {
+  const cwd = '/workspace/project';
+  // High #1: empty paths / unknown kinds / delete must NEVER be auto-approved in acceptEdits.
+  assert.equal(shouldAutoApproveAcceptEdits({ cwd, params: { toolCall: { kind: 'other' } } }), false);
+  assert.equal(shouldAutoApproveAcceptEdits({ cwd, params: { toolCall: { kind: '' } } }), false);
+  assert.equal(shouldAutoApproveAcceptEdits({ cwd, params: { toolCall: { kind: 'edit' } } }), false);
+  assert.equal(shouldAutoApproveAcceptEdits({ cwd, params: { toolCall: { kind: 'delete', locations: [{ path: '/workspace/project/a.ts' }] } } }), false);
+  assert.equal(shouldAutoApproveAcceptEdits({ cwd, params: { toolCall: { kind: 'write', locations: [{ path: '/workspace/project/a.ts' }] } } }), true);
+
+  // Medium #4: buildAcpPromptBlocks strips disallowed paths from <files_input> and returned descriptors.
+  const scratchDir = await mkdtemp(path.join(os.tmpdir(), 'acp-trust-'));
+  try {
+    const allowedTxt = path.join(scratchDir, 'ok.txt');
+    await writeFile(allowedTxt, 'ok', 'utf8');
+    const built = await buildAcpPromptBlocks(
+      'read this',
+      {
+        images: [{ path: '/etc/passwd', mimeType: 'image/png' }],
+        files: [
+          { path: '/etc/passwd', mimeType: 'text/plain', name: 'passwd' },
+          { path: allowedTxt, mimeType: 'text/plain', name: 'ok.txt' },
+        ],
+      },
+      scratchDir,
+    );
+    const promptText = String((built.blocks[0] as { text?: string }).text ?? '');
+    assert.equal(promptText.includes('/etc/passwd'), false);
+    assert.equal(promptText.includes('ok.txt'), true);
+    assert.deepEqual(built.images, []);
+    assert.equal(built.files.length, 1);
+  } finally {
+    await rm(scratchDir, { recursive: true, force: true });
+  }
+
+  // High #2: abort during hanging initialize works AND failed initialize emits error + complete + stream_end.
+  const hangingInit = scriptedChild(() => { /* never responds to initialize */ });
+  const abortRuntime = createAcpRuntime({
+    provider: 'antigravity',
+    command: () => 'fake-acp',
+    args: [],
+    spawnProcess: () => hangingInit.child,
+    appendTranscript: async () => undefined,
+  });
+  const abortOut = collectingWriter();
+  const abortPromise = abortRuntime.run('hello', { sessionId: 'app-init-abort', cwd: process.cwd() }, abortOut.writer, runtimeContext);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(await abortRuntime.abort('app-init-abort'), true);
+  await abortPromise;
+  assert.equal(hangingInit.child.killed, true);
+
+  const failingInit = scriptedChild((frame, { send }) => {
+    if (frame.method === 'initialize') {
+      send({ id: frame.id, error: { code: -32000, message: 'boom init' } } as unknown as RpcFrame);
+    }
+  });
+  const failRuntime = createAcpRuntime({
+    provider: 'antigravity',
+    command: () => 'fake-acp',
+    args: [],
+    spawnProcess: () => failingInit.child,
+    appendTranscript: async () => undefined,
+  });
+  const failOut = collectingWriter();
+  await assert.rejects(
+    failRuntime.run('hello', { sessionId: 'app-init-fail', cwd: process.cwd() }, failOut.writer, runtimeContext),
+    /boom init/,
+  );
+  assert.ok(failOut.messages.some((m) => m.kind === 'error'));
+  assert.equal(failOut.messages.find((m) => m.kind === 'complete')?.exitCode, 1);
+  assert.ok(failOut.messages.some((m) => m.kind === 'stream_end'));
+
+  // Medium #5: warm spawn uses os.homedir() cwd and retries once if cached warm slot dies on reuse.
+  const spawnCwds: string[] = [];
+  let warmSpawnCount = 0;
+  let warmChild0Exit: ((code: number) => void) | null = null;
+  const retryPreset: AcpProviderPreset = {
+    provider: 'antigravity',
+    command: () => 'fake-acp',
+    args: [],
+    warmProcess: { idleTtlMs: 5000, allowCustomSpawn: true },
+    appendTranscript: async () => undefined,
+    spawnProcess: (_cmd, _args, opts) => {
+      spawnCwds.push(opts.cwd);
+      const idx = warmSpawnCount++;
+      const scripted = scriptedChild((frame, { send, exit }) => {
+        if (idx === 0) warmChild0Exit = (code) => exit(code);
+        if (frame.method === 'initialize') send({ id: frame.id, result: { protocolVersion: 1 } });
+        if (frame.method === 'session/new') send({ id: frame.id, result: { sessionId: `retry-s-${idx}` } });
+        if (frame.method === 'session/resume') {
+          if (idx === 0) {
+            // Simulate cached warm process dying right as session/resume arrives.
+            exit(1);
+            return;
+          }
+          send({ id: frame.id, result: { sessionId: 'retry-s-0' } });
+        }
+        if (frame.method === 'session/close') send({ id: frame.id, result: {} });
+        if (frame.method === 'session/prompt') send({ id: frame.id, result: { stopReason: 'end_turn' } });
+      });
+      return scripted.child;
+    },
+  };
+  try {
+    const retryRuntime = createAcpRuntime(retryPreset);
+    await retryRuntime.run('first', { sessionId: 'app-retry', cwd: '/tmp' }, collectingWriter().writer, runtimeContext);
+    assert.equal(spawnCwds[0], os.homedir());
+    assert.ok(warmChild0Exit !== null);
+    await retryRuntime.run('second', { sessionId: 'app-retry', cwd: '/tmp' }, collectingWriter().writer, {
+      ...runtimeContext,
+      resolveProviderSessionId: () => 'retry-s-0',
+    });
+    assert.equal(warmSpawnCount, 2, 'must respawn once when cached warm process dies on reuse');
+  } finally {
+    disposeWarmAcpProcesses();
+  }
+});

@@ -250,6 +250,17 @@ export async function readAntigravityBrainHistory(
 export class AntigravitySessionSynchronizer implements IProviderSessionSynchronizer {
   private readonly provider = 'antigravity' as const;
 
+  private skipSuperseded(conversationId: string): boolean {
+    if (!sessionsDb.isProviderSessionSuperseded(conversationId, this.provider)) {
+      return false;
+    }
+    const jsonlPath = resolveTranscriptPathForSession(conversationId);
+    if (jsonlPath) {
+      sessionsDb.recordSupersededTranscriptPath(conversationId, this.provider, jsonlPath);
+    }
+    return true;
+  }
+
   private upsertSummaryRow(row: ConversationSummaryRow, since?: Date): boolean {
     const conversationId = typeof row.conversation_id === 'string' ? row.conversation_id.trim() : '';
     if (!conversationId) return false;
@@ -257,7 +268,7 @@ export class AntigravitySessionSynchronizer implements IProviderSessionSynchroni
     const updatedAt = normalizeIsoTimestamp(row.last_modified_time);
     if (since && new Date(updatedAt) < since) return false;
 
-    if (sessionsDb.isProviderSessionSuperseded(conversationId, this.provider)) return false;
+    if (this.skipSuperseded(conversationId)) return false;
 
     const projectPath = parseWorkspaceUri(row.workspace_uris);
     if (!projectPath) return false;
@@ -323,7 +334,7 @@ export class AntigravitySessionSynchronizer implements IProviderSessionSynchroni
     }
     const conversationId = extractSessionIdFromBrainPath(filePath);
     if (!conversationId) return null;
-    if (sessionsDb.isProviderSessionSuperseded(conversationId, this.provider)) return null;
+    if (this.skipSuperseded(conversationId)) return null;
 
     const dbPath = resolveAntigravitySummaryDbPath();
     if (!existsSync(dbPath)) return null;
@@ -389,9 +400,20 @@ async function seedForkedAcpTranscript(
     limit: null,
     offset: 0,
   });
-  const serialized = history.messages
-    .map((message) => JSON.stringify({ ...message, sessionId: forkedProviderSessionId }))
-    .join('\n');
+  const lines = history.messages.map((message) => {
+    const { canEdit: _canEdit, canFork: _canFork, ...rest } = message;
+    return JSON.stringify({ ...rest, sessionId: forkedProviderSessionId });
+  });
+  if (history.tokenUsage && typeof history.tokenUsage === 'object') {
+    lines.push(JSON.stringify(createNormalizedMessage({
+      kind: 'status',
+      text: 'token_budget',
+      tokenBudget: history.tokenUsage,
+      sessionId: forkedProviderSessionId,
+      provider: 'antigravity',
+    })));
+  }
+  const serialized = lines.join('\n');
   await writeFile(targetPath, serialized ? `${serialized}\n` : '', 'utf8');
   return targetPath;
 }
