@@ -24,13 +24,26 @@ import { createCompleteMessage, createNormalizedMessage, errorMessage } from '@/
 import { AcpJsonRpcClient, type JsonRpcMessage } from './acp-json-rpc.client.js';
 import type { AcpSessionResult, AcpSessionUpdate } from './acp.types.js';
 
+export type AcpPermissionContext = {
+  params: AnyRecord;
+  cwd: string;
+  availableModeIds: Set<string>;
+};
+
+export type AcpPermissionMapping = {
+  modeId: string;
+  fallbackModeId?: string;
+  autoApprove: boolean | ((context: AcpPermissionContext) => boolean);
+};
+
 export type AcpProviderPreset = {
   provider: LLMProvider;
   command(): string;
   args: string[];
   minimumVersion?: string;
+  supportsSteering?: boolean;
   assertAvailable?(): Promise<void>;
-  mapPermissionMode?(mode: unknown): { modeId: string; autoApprove: boolean };
+  mapPermissionMode?(mode: unknown): AcpPermissionMapping;
   mapConfigOptions?(model: unknown, effort: unknown): { model?: string; effort?: string };
   spawnProcess?(command: string, args: string[], options: {
     cwd: string;
@@ -57,6 +70,7 @@ type ActiveRun = {
   client: AcpJsonRpcClient;
   providerSessionId: string | null;
   cancel(): void;
+  steer?(command: string, messageId: string): Promise<boolean>;
 };
 
 const pendingApprovals = new Map<string, Approval>();
@@ -296,6 +310,10 @@ export function createAcpRuntime(preset: AcpProviderPreset): IProviderRuntime {
       let sessionId = resumeSessionId;
       let streamStarted = false;
       const pendingTools = new Set<string>();
+      const availableModeIds = new Set<string>();
+      const inFlightPrompts = new Set<Promise<void>>();
+      let canSteer = false;
+      let latestUsage: AnyRecord | null = null;
       let sawBackgroundWork = false;
       let continuationReplyEnded = false;
 
@@ -331,7 +349,10 @@ export function createAcpRuntime(preset: AcpProviderPreset): IProviderRuntime {
             ? { outcome: { outcome: 'selected', optionId: selected.optionId } }
             : { outcome: 'cancelled' });
         };
-        if (mode.autoApprove) {
+        const autoApprove = typeof mode.autoApprove === 'function'
+          ? mode.autoApprove({ params, cwd, availableModeIds })
+          : mode.autoApprove;
+        if (autoApprove) {
           select(true);
           return;
         }
@@ -444,10 +465,54 @@ export function createAcpRuntime(preset: AcpProviderPreset): IProviderRuntime {
           kind: 'text', role: 'user', content: command, sessionId, provider,
         }));
 
+        const trackPrompt = (promptText: string): Promise<void> => {
+          const promptPromise = client.call('session/prompt', {
+            sessionId, prompt: [{ type: 'text', text: promptText }],
+          }, 30 * 60 * 1000).then((raw) => {
+            const promptUsage = record(record(raw).usage);
+            if (Object.keys(promptUsage).length > 0) {
+              latestUsage = promptUsage;
+            }
+          }).catch((error) => {
+            if (!aborted) recordAsyncError(error);
+          }).finally(() => {
+            inFlightPrompts.delete(promptPromise);
+          });
+          inFlightPrompts.add(promptPromise);
+          return promptPromise;
+        };
+
+        if (preset.supportsSteering) {
+          active.steer = async (steerCommand, messageId) => {
+            if (aborted || failed || !canSteer || !active.providerSessionId) return false;
+            if (!steerCommand.trim()) return false;
+            trackPrompt(steerCommand);
+            if (sawBackgroundWork) {
+              sawBackgroundWork = false;
+              continuationReplyEnded = false;
+              settleWake?.();
+            }
+            await send(createNormalizedMessage({
+              id: messageId,
+              kind: 'text',
+              role: 'user',
+              content: steerCommand,
+              sessionId: appSessionId || active.providerSessionId,
+              provider,
+            }));
+            return true;
+          };
+        }
+
         const mapped = preset.mapPermissionMode?.(options.permissionMode);
-        const availableModeIds = new Set(setup.modes?.availableModes?.flatMap((mode) => mode.id ? [mode.id] : []) ?? []);
-        if (mapped && availableModeIds.has(mapped.modeId)) {
-          await client.call('session/set_mode', { sessionId, modeId: mapped.modeId }, 30_000);
+        for (const mode of setup.modes?.availableModes ?? []) {
+          if (mode.id) availableModeIds.add(mode.id);
+        }
+        const targetModeId = mapped && availableModeIds.has(mapped.modeId)
+          ? mapped.modeId
+          : (mapped?.fallbackModeId && availableModeIds.has(mapped.fallbackModeId) ? mapped.fallbackModeId : undefined);
+        if (targetModeId) {
+          await client.call('session/set_mode', { sessionId, modeId: targetModeId }, 30_000);
         }
         const config = preset.mapConfigOptions?.(options.model, options.effort) ?? {
           model: options.model === 'default' ? undefined : options.model as string | undefined,
@@ -472,10 +537,33 @@ export function createAcpRuntime(preset: AcpProviderPreset): IProviderRuntime {
         if (effortSupportedByModel) {
           await setConfigOption(client, sessionId, activeConfigOptions, 'thought_level', config.effort);
         }
-        const result = record(await client.call('session/prompt', {
-          sessionId, prompt: [{ type: 'text', text: command }],
-        }, 30 * 60 * 1000));
-        const usage = record(result.usage);
+        canSteer = preset.supportsSteering === true;
+        trackPrompt(command);
+        while (true) {
+          while (inFlightPrompts.size > 0 && !aborted && !asyncError && !processExitError) {
+            await Promise.allSettled([...inFlightPrompts]);
+          }
+          if (!aborted && !asyncError && !processExitError && pendingTools.size > 0) {
+            sawBackgroundWork = true;
+            await waitForPostSettleContinuation(
+              () => (pendingTools.size === 0 && continuationReplyEnded) || inFlightPrompts.size > 0,
+              () => aborted,
+              (wake) => { settleWake = wake; },
+              () => processExitError ?? asyncError,
+              preset.postSettleTimeoutMs,
+            );
+            if (inFlightPrompts.size > 0) {
+              sawBackgroundWork = false;
+              continuationReplyEnded = false;
+              continue;
+            }
+          }
+          break;
+        }
+        canSteer = false;
+        if (!aborted && asyncError) throw asyncError;
+        if (!aborted && processExitError) throw processExitError;
+        const usage: AnyRecord = latestUsage ?? {};
         if (Object.keys(usage).length > 0) {
           const inputTokens = Number(usage.inputTokens ?? 0);
           const outputTokens = Number(usage.outputTokens ?? 0);
@@ -497,16 +585,6 @@ export function createAcpRuntime(preset: AcpProviderPreset): IProviderRuntime {
             },
           }));
         }
-        if (pendingTools.size > 0 && !aborted) {
-          sawBackgroundWork = true;
-          await waitForPostSettleContinuation(
-            () => pendingTools.size === 0 && continuationReplyEnded,
-            () => aborted,
-            (wake) => { settleWake = wake; },
-            () => processExitError ?? asyncError,
-            preset.postSettleTimeoutMs,
-          );
-        }
         await runWritesTail;
         if (!aborted && asyncError) throw asyncError;
         streamStarted = true;
@@ -520,6 +598,7 @@ export function createAcpRuntime(preset: AcpProviderPreset): IProviderRuntime {
           throw error;
         }
       } finally {
+        canSteer = false;
         settleWake = null;
         if (activeRuns.get(runKey) === active) activeRuns.delete(runKey);
         if (sessionId && activeRuns.get(sessionId) === active) activeRuns.delete(sessionId);
@@ -542,6 +621,17 @@ export function createAcpRuntime(preset: AcpProviderPreset): IProviderRuntime {
       active.cancel();
       return true;
     },
+    ...(preset.supportsSteering ? {
+      async steer(sessionId, command, options) {
+        const active = activeRuns.get(sessionId)
+          ?? [...activeRuns.values()].find((entry) => entry.providerSessionId === sessionId);
+        if (!active?.steer) return false;
+        const messageId = typeof options?.messageId === 'string' && options.messageId.trim()
+          ? options.messageId.trim()
+          : randomUUID();
+        return active.steer(command, messageId);
+      },
+    } : {}),
   };
   return runtime;
 }

@@ -17,6 +17,7 @@ import {
 import {
   antigravityPreset,
   resolveAntigravityBinary,
+  shouldAutoApproveAcceptEdits,
 } from '@/modules/providers/list/antigravity/antigravity-preset.js';
 import { AcpSessionsProvider } from '@/modules/providers/acp/acp-sessions.provider.js';
 import type { NormalizedMessage, ProviderRuntimeContext, ProviderRuntimeWriter } from '@/shared/types.js';
@@ -186,11 +187,30 @@ test('Antigravity history upgrades legacy tool results and preserves current too
   ]);
 });
 
-test('Antigravity permission modes map to ACP modes without a yolo mode', () => {
+test('Antigravity permission modes map to ACP modes, auto fallback, and workspace-scoped acceptEdits', () => {
+  const cwd = '/workspace/project';
   assert.deepEqual(antigravityPreset.mapPermissionMode?.('default'), { modeId: 'default', autoApprove: false });
-  assert.deepEqual(antigravityPreset.mapPermissionMode?.('acceptEdits'), { modeId: 'accept-edits', autoApprove: false });
   assert.deepEqual(antigravityPreset.mapPermissionMode?.('plan'), { modeId: 'plan', autoApprove: false });
   assert.deepEqual(antigravityPreset.mapPermissionMode?.('bypassPermissions'), { modeId: 'default', autoApprove: true });
+
+  const acceptEdits = antigravityPreset.mapPermissionMode?.('acceptEdits');
+  assert.equal(acceptEdits?.modeId, 'accept-edits');
+  assert.equal(typeof acceptEdits?.autoApprove, 'function');
+  assert.equal(shouldAutoApproveAcceptEdits({ cwd, params: { toolCall: { kind: 'execute', rawInput: { CommandLine: 'npm test' } } } }), true);
+  assert.equal(shouldAutoApproveAcceptEdits({ cwd, params: { toolCall: { kind: 'execute', rawInput: { CommandLine: 'ls', Cwd: '/etc' } } } }), false);
+  assert.equal(shouldAutoApproveAcceptEdits({ cwd, params: { toolCall: { kind: 'read', locations: [{ path: '/home/user/.gemini/config.json' }] } } }), true);
+  assert.equal(shouldAutoApproveAcceptEdits({ cwd, params: { toolCall: { kind: 'edit', locations: [{ path: '/workspace/project/src/a.ts' }] } } }), true);
+  assert.equal(shouldAutoApproveAcceptEdits({ cwd, params: { toolCall: { kind: 'edit', locations: [{ path: '/etc/passwd' }] } } }), false);
+
+  const auto = antigravityPreset.mapPermissionMode?.('auto');
+  assert.equal(auto?.modeId, 'auto');
+  assert.equal(auto?.fallbackModeId, 'accept-edits');
+  assert.equal(typeof auto?.autoApprove, 'function');
+  if (typeof auto?.autoApprove === 'function') {
+    assert.equal(auto.autoApprove({ params: {}, cwd, availableModeIds: new Set(['default', 'accept-edits', 'plan']) }), true);
+    assert.equal(auto.autoApprove({ params: {}, cwd, availableModeIds: new Set(['default', 'auto', 'accept-edits', 'plan']) }), false);
+  }
+
   assert.deepEqual(antigravityPreset.mapConfigOptions?.('gemini-4-hydrogen-xhigh', undefined), {
     model: 'gemini-4-hydrogen', effort: 'xhigh',
   });
@@ -575,4 +595,235 @@ test('ACP routes transcript persistence failures from notifications into run err
   } finally {
     process.off('unhandledRejection', onUnhandled);
   }
+});
+
+test('ACP acceptEdits auto-approves workspace commands and reads, and auto falls back to accept-edits', async () => {
+  const cwd = '/workspace/project';
+  const sessionId = `perm-${Date.now()}`;
+  const setModes: string[] = [];
+  const replies: Array<{ id: RpcFrame['id']; result: unknown }> = [];
+  const scripted = scriptedChild((frame, { send }) => {
+    if (frame.method === 'initialize') send({ id: frame.id, result: { protocolVersion: 1 } });
+    if (frame.method === 'session/new') {
+      send({
+        id: frame.id,
+        result: {
+          sessionId,
+          modes: { availableModes: [{ id: 'default' }, { id: 'accept-edits' }, { id: 'plan' }] },
+        },
+      });
+    }
+    if (frame.method === 'session/set_mode') {
+      setModes.push(String((frame.params as { modeId?: string })?.modeId));
+      send({ id: frame.id, result: {} });
+    }
+    if (frame.method === 'session/prompt') {
+      send({
+        id: 'perm-cmd',
+        method: 'session/request_permission',
+        params: {
+          options: [{ optionId: 'allow', kind: 'allow_once' }, { optionId: 'deny', kind: 'reject_once' }],
+          toolCall: { kind: 'execute', title: 'ls -la', rawInput: { CommandLine: 'ls -la' } },
+        },
+      });
+      send({
+        id: 'perm-outside',
+        method: 'session/request_permission',
+        params: {
+          options: [{ optionId: 'allow', kind: 'allow_once' }, { optionId: 'deny', kind: 'reject_once' }],
+          toolCall: { kind: 'edit', title: 'edit /etc/hosts', locations: [{ path: '/etc/hosts' }] },
+        },
+      });
+      setTimeout(() => send({ id: frame.id, result: { stopReason: 'end_turn' } }), 40);
+    }
+    if (frame.id !== undefined && !frame.method) {
+      replies.push({ id: frame.id, result: frame.result });
+    }
+  });
+
+  const runtime = createAcpRuntime({
+    ...antigravityPreset,
+    command: () => 'fake-acp',
+    assertAvailable: undefined,
+    spawnProcess: () => scripted.child,
+    appendTranscript: async () => undefined,
+  });
+  const { messages, writer } = collectingWriter();
+  const runPromise = runtime.run(
+    'check permissions',
+    { sessionId: 'app-perm', cwd, permissionMode: 'acceptEdits' },
+    writer,
+    runtimeContext,
+  );
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  const pending = runtime.permissions!.listPending('app-perm') as Array<{ requestId: string }>;
+  assert.equal(pending.length, 1, 'only outside-workspace edit should prompt');
+  runtime.permissions!.resolve(pending[0].requestId, { allow: true });
+  await runPromise;
+
+  assert.deepEqual(setModes, ['accept-edits']);
+  assert.equal(replies.find((r) => r.id === 'perm-cmd')?.result !== undefined, true);
+  assert.equal(messages.filter((m) => m.kind === 'permission_request').length, 1);
+
+  // Now verify `auto` falls back to `accept-edits` and auto-approves everything when `auto` is unavailable.
+  const autoScripted = scriptedChild((frame, { send }) => {
+    if (frame.method === 'initialize') send({ id: frame.id, result: { protocolVersion: 1 } });
+    if (frame.method === 'session/new') {
+      send({
+        id: frame.id,
+        result: {
+          sessionId: `${sessionId}-auto`,
+          modes: { availableModes: [{ id: 'default' }, { id: 'accept-edits' }, { id: 'plan' }] },
+        },
+      });
+    }
+    if (frame.method === 'session/set_mode') {
+      setModes.push(String((frame.params as { modeId?: string })?.modeId));
+      send({ id: frame.id, result: {} });
+    }
+    if (frame.method === 'session/prompt') {
+      send({
+        id: 'perm-auto-outside',
+        method: 'session/request_permission',
+        params: {
+          options: [{ optionId: 'allow', kind: 'allow_once' }],
+          toolCall: { kind: 'edit', locations: [{ path: '/etc/hosts' }] },
+        },
+      });
+      setTimeout(() => send({ id: frame.id, result: { stopReason: 'end_turn' } }), 25);
+    }
+  });
+  const autoRuntime = createAcpRuntime({
+    ...antigravityPreset,
+    command: () => 'fake-acp',
+    assertAvailable: undefined,
+    spawnProcess: () => autoScripted.child,
+    appendTranscript: async () => undefined,
+  });
+  const autoOut = collectingWriter();
+  await autoRuntime.run('auto run', { sessionId: 'app-auto', cwd, permissionMode: 'auto' }, autoOut.writer, runtimeContext);
+  assert.deepEqual(setModes, ['accept-edits', 'accept-edits']);
+  assert.equal(autoOut.messages.filter((m) => m.kind === 'permission_request').length, 0);
+});
+
+test('ACP steering dispatches concurrent session/prompt, echoes user messageId, and awaits all prompts', async () => {
+  const sessionId = `steer-${Date.now()}`;
+  const persisted: NormalizedMessage[] = [];
+  const promptCalls: Array<{ id: RpcFrame['id']; text: string }> = [];
+  let prompt1Id: RpcFrame['id'];
+
+  const scripted = scriptedChild((frame, { send }) => {
+    if (frame.method === 'initialize') send({ id: frame.id, result: { protocolVersion: 1 } });
+    if (frame.method === 'session/new') send({ id: frame.id, result: { sessionId } });
+    if (frame.method === 'session/prompt') {
+      const text = (frame.params as { prompt?: Array<{ text?: string }> })?.prompt?.[0]?.text ?? '';
+      promptCalls.push({ id: frame.id, text });
+      if (promptCalls.length === 1) {
+        prompt1Id = frame.id;
+        send({
+          method: 'session/update',
+          params: { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'part-1 ' } } },
+        });
+      } else {
+        // Mirror real agy acp behavior: superseded prompt 1 resolves immediately, prompt 2 finishes later with usage.
+        send({ id: prompt1Id, result: { stopReason: 'end_turn' } });
+        setTimeout(() => {
+          send({
+            method: 'session/update',
+            params: { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'part-2' } } },
+          });
+          send({
+            id: frame.id,
+            result: { stopReason: 'end_turn', usage: { inputTokens: 10, outputTokens: 20, totalTokens: 30 } },
+          });
+        }, 30);
+      }
+    }
+  });
+
+  const runtime = createAcpRuntime({
+    ...antigravityPreset,
+    command: () => 'fake-acp',
+    assertAvailable: undefined,
+    spawnProcess: () => scripted.child,
+    appendTranscript: async (_sid, message) => {
+      persisted.push(message);
+    },
+  });
+
+  assert.equal(await runtime.steer?.('missing-session', 'hello', { messageId: 'm0' }), false);
+
+  const { messages, writer } = collectingWriter();
+  const runPromise = runtime.run('first prompt', { sessionId: 'app-steer', cwd: process.cwd() }, writer, runtimeContext);
+
+  // Wait until prompt 1 is in flight.
+  await new Promise((resolve) => {
+    const check = () => (promptCalls.length >= 1 ? resolve(undefined) : setTimeout(check, 5));
+    check();
+  });
+
+  const accepted = await runtime.steer?.('app-steer', 'steer course', { messageId: 'steer-uuid-1' });
+  assert.equal(accepted, true);
+  assert.equal(await runtime.steer?.('app-steer', '   ', { messageId: 'steer-empty' }), false);
+
+  await runPromise;
+
+  assert.equal(promptCalls.length, 2);
+  assert.equal(promptCalls[1].text, 'steer course');
+  const steerEcho = messages.find((m) => m.kind === 'text' && m.role === 'user' && m.id === 'steer-uuid-1');
+  assert.ok(steerEcho, 'steered user message must be emitted with exact messageId');
+  assert.equal(steerEcho.content, 'steer course');
+  assert.ok(persisted.some((m) => m.id === 'steer-uuid-1' && m.kind === 'text' && m.role === 'user'));
+  assert.equal(messages.filter((m) => m.kind === 'stream_delta').map((m) => m.content).join(''), 'part-1 part-2');
+  const budget = messages.find((m) => m.kind === 'status' && m.text === 'token_budget')?.tokenBudget as { totalTokens?: number } | undefined;
+  assert.equal(budget?.totalTokens, 30);
+  assert.equal(messages.find((m) => m.kind === 'complete')?.exitCode, 0);
+  assert.equal(await runtime.steer?.('app-steer', 'too late', { messageId: 'steer-late' }), false);
+});
+
+test('ACP steering wakes post-settle background tool wait and runs steered prompt before completing', async () => {
+  const sessionId = `steer-bg-${Date.now()}`;
+  let promptCount = 0;
+  const scripted = scriptedChild((frame, { send }) => {
+    if (frame.method === 'initialize') send({ id: frame.id, result: { protocolVersion: 1 } });
+    if (frame.method === 'session/new') send({ id: frame.id, result: { sessionId } });
+    if (frame.method === 'session/prompt') {
+      promptCount += 1;
+      if (promptCount === 1) {
+        send({
+          method: 'session/update',
+          params: { sessionId, update: { sessionUpdate: 'tool_call', toolCallId: 'bg-1', title: 'Background task', status: 'in_progress' } },
+        });
+        send({ id: frame.id, result: { stopReason: 'end_turn' } });
+      } else {
+        setTimeout(() => {
+          send({
+            method: 'session/update',
+            params: { sessionId, update: { sessionUpdate: 'tool_call_update', toolCallId: 'bg-1', status: 'completed', rawOutput: 'done' } },
+          });
+          send({ method: 'session/update', params: { sessionId, update: { sessionUpdate: 'usage_update', used: 50, size: 1000 } } });
+          send({ id: frame.id, result: { stopReason: 'end_turn' } });
+        }, 20);
+      }
+    }
+  });
+
+  const runtime = createAcpRuntime({
+    ...antigravityPreset,
+    command: () => 'fake-acp',
+    assertAvailable: undefined,
+    spawnProcess: () => scripted.child,
+    appendTranscript: async () => undefined,
+    postSettleTimeoutMs: 500,
+  });
+
+  const { messages, writer } = collectingWriter();
+  const runPromise = runtime.run('start bg', { sessionId: 'app-steer-bg', cwd: process.cwd() }, writer, runtimeContext);
+  await new Promise((resolve) => setTimeout(resolve, 25));
+
+  assert.equal(await runtime.steer?.('app-steer-bg', 'follow up', { messageId: 'steer-bg-1' }), true);
+  await runPromise;
+
+  assert.equal(promptCount, 2);
+  assert.equal(messages.find((m) => m.kind === 'complete')?.exitCode, 0);
 });

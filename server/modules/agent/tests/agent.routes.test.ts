@@ -534,7 +534,7 @@ test('Agent capabilities list the permission modes per provider behind the same 
     assert.deepEqual(body.permissionModes.cursor, ['bypassPermissions']);
     assert.deepEqual(body.permissionModes.codex, ['bypassPermissions', 'acceptEdits']);
     assert.ok(body.permissionModes.claude.includes('acceptEdits'));
-    assert.deepEqual(body.permissionModes.antigravity, ['bypassPermissions', 'default', 'acceptEdits', 'plan']);
+    assert.deepEqual(body.permissionModes.antigravity, ['bypassPermissions', 'default', 'auto', 'acceptEdits', 'plan']);
   });
   await withAgentServer(createDependencies({ platformMode: false }), async (baseUrl) => {
     assert.equal((await fetch(`${baseUrl}/api/agent/capabilities`)).status, 401);

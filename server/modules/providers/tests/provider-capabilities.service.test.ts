@@ -54,3 +54,17 @@ test('side questions are supported by claude, codex and opencode, not by cursor'
     assert.equal(capabilities.supportsSideQuestions, supported, `${provider}: supportsSideQuestions`);
   }
 });
+
+test('mid-turn steering is supported by claude and antigravity', () => {
+  const expected: Record<LLMProvider, boolean> = {
+    claude: true,
+    codex: false,
+    cursor: false,
+    opencode: false,
+    antigravity: true,
+  };
+  for (const [provider, supported] of Object.entries(expected) as Array<[LLMProvider, boolean]>) {
+    const capabilities = providerCapabilitiesService.getProviderCapabilities(provider) as unknown as Record<string, unknown>;
+    assert.equal(capabilities.supportsSteering, supported, `${provider}: supportsSteering`);
+  }
+});

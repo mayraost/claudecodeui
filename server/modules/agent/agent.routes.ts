@@ -21,14 +21,14 @@ const AGENT_RUN_PROVIDERS = ['claude', 'cursor', 'codex', 'opencode', 'antigravi
  *     request for approval could never be answered;
  *   - opencode: `default` asks in the session's tab;
  *   - cursor: its CLI cannot ask, so bypass is the only mode;
- *   - antigravity: ACP modes are default/accept-edits/plan; bypass runs default and auto-allows requests.
+ *   - antigravity: ACP modes are default/accept-edits/plan (plus auto fallback); bypass runs default and auto-allows requests.
  */
 export const AGENT_PERMISSION_MODES: Readonly<Record<string, readonly string[]>> = {
   claude: ['bypassPermissions', 'default', 'acceptEdits', 'plan'],
   codex: ['bypassPermissions', 'acceptEdits'],
   opencode: ['bypassPermissions', 'default'],
   cursor: ['bypassPermissions'],
-  antigravity: ['bypassPermissions', 'default', 'acceptEdits', 'plan'],
+  antigravity: ['bypassPermissions', 'default', 'auto', 'acceptEdits', 'plan'],
 };
 
 /** What the route reads off a session row it continues: the row, not the request, says which provider and project a session belongs to. */
