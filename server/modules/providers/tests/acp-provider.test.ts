@@ -13,6 +13,8 @@ import {
   acpTranscript,
   buildAcpPromptBlocks,
   createAcpRuntime,
+  disposeWarmAcpProcesses,
+  forkAcpSession,
   normalizeAcpUpdate,
   type AcpProviderPreset,
 } from '@/modules/providers/acp/acp-runtime.js';
@@ -968,5 +970,107 @@ test('AcpSessionsProvider collapses thinking chunks, exposes tokenUsage, and gat
     assert.equal(usage?.outputTokens, 100);
   } finally {
     await rm(scratchDir, { recursive: true, force: true });
+  }
+});
+
+test('ACP 1-slot warm process reuses initialized child, invalidates on config change, and disposes on abort or idle TTL', async () => {
+  const scratchHome = await mkdtemp(path.join(os.tmpdir(), 'acp-warm-'));
+  const origHomedir = os.homedir;
+  (os as { homedir: () => string }).homedir = () => scratchHome;
+  const cfgPath = path.join(scratchHome, '.gemini', 'config', 'mcp_config.json');
+  await mkdir(path.dirname(cfgPath), { recursive: true });
+  await writeFile(cfgPath, '{"mcpServers":{}}\n', 'utf8');
+
+  let spawns = 0;
+  let initCalls = 0;
+  let closeCalls = 0;
+  const children: Array<{ killed: boolean }> = [];
+  const methodsPerChild: string[][] = [];
+
+  const preset: AcpProviderPreset = {
+    provider: 'antigravity',
+    command: () => 'fake-acp',
+    args: [],
+    warmProcess: {
+      idleTtlMs: 80,
+      fingerprintPaths: [['.gemini', 'config', 'mcp_config.json']],
+      allowCustomSpawn: true,
+    },
+    appendTranscript: async () => undefined,
+    spawnProcess: () => {
+      const idx = spawns++;
+      const calls: string[] = [];
+      methodsPerChild.push(calls);
+      const scripted = scriptedChild((frame, { send }) => {
+        if (frame.method) calls.push(frame.method);
+        if (frame.method === 'initialize') {
+          initCalls += 1;
+          send({ id: frame.id, result: { protocolVersion: 1 } });
+        }
+        if (frame.method === 'session/new') send({ id: frame.id, result: { sessionId: `warm-s-${idx}` } });
+        if (frame.method === 'session/resume') send({ id: frame.id, result: { sessionId: (frame.params as { sessionId?: string })?.sessionId } });
+        if (frame.method === 'session/close') {
+          closeCalls += 1;
+          send({ id: frame.id, result: {} });
+        }
+        if (frame.method === 'session/fork') send({ id: frame.id, result: { sessionId: `warm-fork-${idx}` } });
+        if (frame.method === 'session/prompt') {
+          const text = (frame.params as { prompt?: Array<{ text?: string }> })?.prompt?.[0]?.text ?? '';
+          if (text === 'hang') return; // Wait for abort.
+          send({ id: frame.id, result: { stopReason: 'end_turn' } });
+        }
+      });
+      children.push(scripted.child);
+      return scripted.child;
+    },
+  };
+
+  try {
+    const runtime = createAcpRuntime(preset);
+    // Run 1 spawns child 0 and keeps it warm after session/close.
+    await runtime.run('first', { sessionId: 'app-warm-1', cwd: scratchHome }, collectingWriter().writer, runtimeContext);
+    assert.equal(spawns, 1);
+    assert.equal(initCalls, 1);
+    assert.equal(closeCalls, 1);
+    assert.equal(children[0]?.killed, false);
+
+    // Run 2 reuses child 0 without another spawn or initialize, and resumes warm-s-0.
+    await runtime.run('second', { sessionId: 'app-warm-1', cwd: scratchHome }, collectingWriter().writer, {
+      ...runtimeContext,
+      resolveProviderSessionId: () => 'warm-s-0',
+    });
+    assert.equal(spawns, 1);
+    assert.equal(initCalls, 1);
+    assert.equal(closeCalls, 2);
+
+    // forkAcpSession also reuses child 0 and closes the forked session cleanly.
+    const forkedId = await forkAcpSession(preset, { sessionId: 'warm-s-0', cwd: scratchHome });
+    assert.equal(forkedId, 'warm-fork-0');
+    assert.equal(spawns, 1);
+    assert.equal(closeCalls, 3);
+    assert.ok(methodsPerChild[0]?.includes('session/fork'));
+
+    // Changing fingerprinted MCP config invalidates child 0 and spawns child 1.
+    await writeFile(cfgPath, '{"mcpServers":{"x":{"serverUrl":"https://x"}}}\n', 'utf8');
+    await runtime.run('after-cfg', { sessionId: 'app-warm-2', cwd: scratchHome }, collectingWriter().writer, runtimeContext);
+    assert.equal(spawns, 2);
+    assert.equal(children[0]?.killed, true);
+    assert.equal(children[1]?.killed, false);
+
+    // Wait past idle TTL (80ms) -> child 1 is disposed automatically.
+    await new Promise((resolve) => setTimeout(resolve, 140));
+    assert.equal(children[1]?.killed, true);
+
+    // Aborted run spawns child 2 and never returns it to pool.
+    const abortRun = runtime.run('hang', { sessionId: 'app-warm-abort', cwd: scratchHome }, collectingWriter().writer, runtimeContext);
+    await waitFor(() => methodsPerChild[2]?.includes('session/prompt') ?? false);
+    assert.equal(await runtime.abort('app-warm-abort'), true);
+    await abortRun;
+    assert.equal(spawns, 3);
+    assert.equal(children[2]?.killed, true);
+  } finally {
+    disposeWarmAcpProcesses();
+    (os as { homedir: () => string }).homedir = origHomedir;
+    await rm(scratchHome, { recursive: true, force: true });
   }
 });

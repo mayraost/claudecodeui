@@ -4,6 +4,7 @@
  */
 import type { ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { statSync } from 'node:fs';
 import { appendFile, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -46,12 +47,22 @@ export type AcpPermissionMapping = {
   autoApprove: boolean | ((context: AcpPermissionContext) => boolean);
 };
 
+export type AcpWarmProcessConfig = {
+  /** Idle timeout before closing an unused warm process (default: 10 minutes). */
+  idleTtlMs?: number;
+  /** Home-relative config/auth paths whose mtime+size invalidate the warm process. */
+  fingerprintPaths?: string[][];
+  /** Testing opt-in so presets using a custom spawnProcess can exercise the pool. */
+  allowCustomSpawn?: boolean;
+};
+
 export type AcpProviderPreset = {
   provider: LLMProvider;
   command(): string;
   args: string[];
   minimumVersion?: string;
   supportsSteering?: boolean;
+  warmProcess?: boolean | AcpWarmProcessConfig;
   assertAvailable?(): Promise<void>;
   mapPermissionMode?(mode: unknown): AcpPermissionMapping;
   mapConfigOptions?(model: unknown, effort: unknown): { model?: string; effort?: string };
@@ -92,6 +103,199 @@ const pendingApprovals = new Map<string, Approval>();
 const activeRuns = new Map<string, ActiveRun>();
 const transcriptQueues = new Map<string, Promise<void>>();
 const POST_SETTLE_TIMEOUT_MS = 30 * 60 * 1000;
+const DEFAULT_WARM_IDLE_TTL_MS = 10 * 60 * 1000;
+
+type WarmAcpSlot = {
+  preset: AcpProviderPreset;
+  child: ChildProcess;
+  client: AcpJsonRpcClient;
+  fingerprint: string;
+  idleTimer: NodeJS.Timeout | null;
+  dead: boolean;
+  stderrTail: string;
+  onRequest: ((message: JsonRpcMessage) => void) | null;
+  onExit: ((code: number | null, signal: NodeJS.Signals | null) => void) | null;
+};
+
+const warmSlots = new Map<AcpProviderPreset, WarmAcpSlot>();
+let warmPoolExitHookRegistered = false;
+
+function getWarmConfig(preset: AcpProviderPreset): AcpWarmProcessConfig | null {
+  if (!preset.warmProcess) return null;
+  const cfg: AcpWarmProcessConfig = preset.warmProcess === true ? {} : preset.warmProcess;
+  if (preset.spawnProcess && !cfg.allowCustomSpawn) return null;
+  return cfg;
+}
+
+function statFingerprint(filePath: string): string {
+  try {
+    const info = statSync(filePath);
+    return `${info.mtimeMs}:${info.size}`;
+  } catch {
+    return 'missing';
+  }
+}
+
+function computeWarmFingerprint(preset: AcpProviderPreset, cfg: AcpWarmProcessConfig | null): string {
+  const command = preset.command();
+  const home = os.homedir();
+  const extraStats = (cfg?.fingerprintPaths ?? []).map((segments) =>
+    `${segments.join('/')}=${statFingerprint(path.join(home, ...segments))}`);
+  return [
+    command,
+    preset.args.join('\0'),
+    home,
+    statFingerprint(command),
+    ...extraStats,
+  ].join('|');
+}
+
+function clearWarmIdleTimer(slot: WarmAcpSlot): void {
+  if (slot.idleTimer) {
+    clearTimeout(slot.idleTimer);
+    slot.idleTimer = null;
+  }
+}
+
+function disposeWarmSlot(slot: WarmAcpSlot): void {
+  clearWarmIdleTimer(slot);
+  if (warmSlots.get(slot.preset) === slot) {
+    warmSlots.delete(slot.preset);
+  }
+  slot.dead = true;
+  slot.onRequest = null;
+  slot.onExit = null;
+  slot.client.close();
+  if (!slot.child.killed) slot.child.kill();
+}
+
+export function disposeWarmAcpProcesses(): void {
+  for (const slot of [...warmSlots.values()]) {
+    disposeWarmSlot(slot);
+  }
+}
+
+function ensureWarmPoolExitHook(): void {
+  if (warmPoolExitHookRegistered) return;
+  warmPoolExitHookRegistered = true;
+  process.once('exit', () => {
+    disposeWarmAcpProcesses();
+  });
+}
+
+async function acquireAcpSlot(preset: AcpProviderPreset, cwd: string): Promise<WarmAcpSlot> {
+  const warmCfg = getWarmConfig(preset);
+  const fingerprint = computeWarmFingerprint(preset, warmCfg);
+
+  if (warmCfg) {
+    ensureWarmPoolExitHook();
+    const cached = warmSlots.get(preset);
+    if (cached) {
+      warmSlots.delete(preset);
+      clearWarmIdleTimer(cached);
+      if (!cached.dead && !cached.child.killed && cached.child.stdin?.writable && cached.fingerprint === fingerprint) {
+        cached.stderrTail = '';
+        return cached;
+      }
+      disposeWarmSlot(cached);
+    }
+  }
+
+  const child = (preset.spawnProcess ?? spawn)(preset.command(), preset.args, {
+    cwd,
+    env: process.env,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  const client = new AcpJsonRpcClient(child);
+  const slot: WarmAcpSlot = {
+    preset,
+    child,
+    client,
+    fingerprint,
+    idleTimer: null,
+    dead: false,
+    stderrTail: '',
+    onRequest: null,
+    onExit: null,
+  };
+  // Always drain stderr so large OAuth URLs and progress logs never stall the pipe.
+  child.stderr?.on('data', (chunk) => {
+    slot.stderrTail = `${slot.stderrTail}${String(chunk)}`.slice(-2000);
+  });
+  client.on('request', (message: JsonRpcMessage) => {
+    if (slot.onRequest) {
+      slot.onRequest(message);
+      return;
+    }
+    if (message.id !== undefined) {
+      client.respondError(message.id, -32601, `Unexpected ACP request while idle: ${message.method}`);
+    }
+  });
+  client.on('exit', (code: number | null, signal: NodeJS.Signals | null) => {
+    slot.dead = true;
+    clearWarmIdleTimer(slot);
+    if (warmSlots.get(preset) === slot) warmSlots.delete(preset);
+    slot.onExit?.(code, signal);
+  });
+
+  try {
+    await client.call('initialize', {
+      protocolVersion: 1,
+      clientCapabilities: { fs: { readTextFile: true, writeTextFile: true }, terminal: false },
+      clientInfo: { name: 'CloudCLI', version: process.env.npm_package_version ?? '0.0.0' },
+    }, 90_000);
+    return slot;
+  } catch (error) {
+    disposeWarmSlot(slot);
+    throw error;
+  }
+}
+
+async function releaseAcpSlot(
+  preset: AcpProviderPreset,
+  slot: WarmAcpSlot,
+  options: { closeSessionId?: string; keepAlive: boolean },
+): Promise<void> {
+  slot.onRequest = null;
+  slot.onExit = null;
+  const warmCfg = getWarmConfig(preset);
+  if (!warmCfg || !options.keepAlive || slot.dead || slot.child.killed || !slot.child.stdin?.writable) {
+    disposeWarmSlot(slot);
+    return;
+  }
+
+  if (options.closeSessionId) {
+    try {
+      await slot.client.call('session/close', { sessionId: options.closeSessionId }, 5_000);
+    } catch (error) {
+      // Older or minimal ACP agents may not implement session/close (-32601);
+      // only dispose on transport/timeout failures.
+      const code = (error as { code?: number } | null)?.code;
+      if (code !== -32601) {
+        disposeWarmSlot(slot);
+        return;
+      }
+    }
+  }
+
+  const currentFingerprint = computeWarmFingerprint(preset, warmCfg);
+  if (slot.dead || slot.child.killed || !slot.child.stdin?.writable || slot.fingerprint !== currentFingerprint) {
+    disposeWarmSlot(slot);
+    return;
+  }
+
+  const previous = warmSlots.get(preset);
+  if (previous && previous !== slot) {
+    disposeWarmSlot(previous);
+  }
+  warmSlots.set(preset, slot);
+  const idleTtlMs = warmCfg.idleTtlMs ?? DEFAULT_WARM_IDLE_TTL_MS;
+  clearWarmIdleTimer(slot);
+  slot.idleTimer = setTimeout(() => {
+    disposeWarmSlot(slot);
+  }, idleTtlMs);
+  slot.idleTimer.unref?.();
+}
 
 const record = (value: unknown): AnyRecord => value && typeof value === 'object' && !Array.isArray(value)
   ? value as AnyRecord
@@ -285,14 +489,8 @@ export function createAcpRuntime(preset: AcpProviderPreset): IProviderRuntime {
         : (options.providerSessionId
           ? String(options.providerSessionId)
           : context.resolveProviderSessionId(options.sessionId as string | undefined) ?? '');
-      const child = (preset.spawnProcess ?? spawn)(preset.command(), preset.args, {
-        cwd,
-        env: process.env,
-        stdio: ['pipe', 'pipe', 'pipe'],
-      });
-      // Always drain stderr. It can contain large OAuth URLs and progress logs.
-      child.stderr?.on('data', () => undefined);
-      const client = new AcpJsonRpcClient(child);
+      const slot = await acquireAcpSlot(preset, cwd);
+      const { child, client } = slot;
       const persistTranscript = preset.appendTranscript ?? appendTranscript;
       let aborted = false;
       let failed = false;
@@ -319,7 +517,7 @@ export function createAcpRuntime(preset: AcpProviderPreset): IProviderRuntime {
               // Stdin may already be closed when cancellation runs.
             }
           }
-          child.kill();
+          disposeWarmSlot(slot);
           settleWake?.();
         },
       };
@@ -334,14 +532,14 @@ export function createAcpRuntime(preset: AcpProviderPreset): IProviderRuntime {
       let sawBackgroundWork = false;
       let continuationReplyEnded = false;
 
-      client.on('exit', (code: number | null, signal: NodeJS.Signals | null) => {
+      slot.onExit = (code, signal) => {
         if (aborted) {
           settleWake?.();
           return;
         }
         processExitError = new Error(`ACP process exited (${code ?? signal ?? 'unknown'})`);
         settleWake?.();
-      });
+      };
 
       const persist = (targetSessionId: string, message: NormalizedMessage): Promise<void> => {
         const writePromise = enqueueTranscriptWrite(targetSessionId, message, persistTranscript);
@@ -401,7 +599,7 @@ export function createAcpRuntime(preset: AcpProviderPreset): IProviderRuntime {
         }));
       };
 
-      client.on('request', (message: JsonRpcMessage) => {
+      slot.onRequest = (message: JsonRpcMessage) => {
         const params = record(message.params);
         if (message.method === 'session/update') {
           const update = record(params.update) as AcpSessionUpdate;
@@ -457,14 +655,9 @@ export function createAcpRuntime(preset: AcpProviderPreset): IProviderRuntime {
           return;
         }
         if (message.id !== undefined) client.respondError(message.id, -32601, `Unsupported ACP request: ${message.method}`);
-      });
+      };
 
       try {
-        await client.call('initialize', {
-          protocolVersion: 1,
-          clientCapabilities: { fs: { readTextFile: true, writeTextFile: true }, terminal: false },
-          clientInfo: { name: 'CloudCLI', version: process.env.npm_package_version ?? '0.0.0' },
-        }, 90_000);
         const setup = await client.call(sessionId ? 'session/resume' : 'session/new', {
           ...(sessionId ? { sessionId } : {}), cwd,
           mcpServers: Array.isArray(options.mcpServers) ? options.mcpServers : [],
@@ -638,8 +831,12 @@ export function createAcpRuntime(preset: AcpProviderPreset): IProviderRuntime {
         for (const [id, approval] of pendingApprovals) {
           if (approval.runId === runId) pendingApprovals.delete(id);
         }
-        client.close();
-        if (!child.killed) child.kill();
+        await releaseAcpSlot(preset, slot, {
+          closeSessionId: sessionId || undefined,
+          keepAlive: !aborted && !failed && !asyncError && !processExitError,
+        }).catch(() => {
+          disposeWarmSlot(slot);
+        });
         if (!aborted) writer.send(createCompleteMessage({
           provider, sessionId: appSessionId || sessionId, exitCode: failed ? 1 : 0,
         }));
@@ -835,34 +1032,27 @@ export async function forkAcpSession(
 ): Promise<string> {
   await preset.assertAvailable?.();
   const cwd = path.resolve(input.cwd || process.cwd());
-  const child = (preset.spawnProcess ?? spawn)(preset.command(), preset.args, {
-    cwd,
-    env: process.env,
-    stdio: ['pipe', 'pipe', 'pipe'],
-  });
-  let stderrTail = '';
-  child.stderr?.on('data', (chunk) => {
-    stderrTail = `${stderrTail}${String(chunk)}`.slice(-2000);
-  });
-  const client = new AcpJsonRpcClient(child);
+  const slot = await acquireAcpSlot(preset, cwd);
+  let forkedSessionId = '';
+  let succeeded = false;
   try {
-    await client.call('initialize', {
-      protocolVersion: 1,
-      clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
-      clientInfo: { name: 'CloudCLI', version: process.env.npm_package_version ?? '0.0.0' },
-    }, 30_000);
-    const result = await client.call('session/fork', {
+    const result = await slot.client.call('session/fork', {
       sessionId: input.sessionId,
       cwd,
     }, 30_000) as AcpSessionResult | null;
-    const forkedSessionId = typeof result?.sessionId === 'string' ? result.sessionId.trim() : '';
+    forkedSessionId = typeof result?.sessionId === 'string' ? result.sessionId.trim() : '';
     if (!forkedSessionId) {
-      throw new Error(stderrTail.trim() || 'ACP session/fork returned no sessionId');
+      throw new Error(slot.stderrTail.trim() || 'ACP session/fork returned no sessionId');
     }
+    succeeded = true;
     return forkedSessionId;
   } finally {
-    client.close();
-    if (!child.killed) child.kill();
+    await releaseAcpSlot(preset, slot, {
+      closeSessionId: forkedSessionId || undefined,
+      keepAlive: succeeded,
+    }).catch(() => {
+      disposeWarmSlot(slot);
+    });
   }
 }
 

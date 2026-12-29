@@ -78,6 +78,14 @@ export const antigravityPreset: AcpProviderPreset = {
   args: ['acp'],
   minimumVersion: ANTIGRAVITY_MINIMUM_VERSION,
   supportsSteering: true,
+  warmProcess: {
+    idleTtlMs: 10 * 60 * 1000,
+    fingerprintPaths: [
+      ['.gemini', 'config', 'mcp_config.json'],
+      ['.gemini', 'antigravity-cli', 'settings.json'],
+      ['.gemini', 'antigravity-cli', 'antigravity-oauth-token-unified'],
+    ],
+  },
   updateModels: antigravityModelCache.update,
   async assertAvailable() {
     assertCliVersion(resolveAntigravityBinary(), {
