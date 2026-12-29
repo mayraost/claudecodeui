@@ -6,8 +6,9 @@ import path from 'node:path';
 import spawn from 'cross-spawn';
 
 import { AcpJsonRpcClient } from './acp-json-rpc.client.js';
-import { extractAcpModels, type AcpProviderPreset } from './acp-runtime.js';
+import { parseAcpModels, type AcpProviderPreset } from './acp-runtime.js';
 import type { AcpSessionResult } from './acp.types.js';
+import type { ProviderModelOption } from '@/shared/types.js';
 
 /**
  * Whether an ACP agent is signed in. Agents may keep their token in the OS
@@ -153,7 +154,10 @@ const SIGNED_IN_TTL_MS = 5 * 60_000;
 const SIGNED_OUT_TTL_MS = 15_000;
 const NOT_SIGNED_IN = /not (logged|signed) in|authenticat|auth_required|login/i;
 
-async function runProbe(config: AcpAccountProbeConfig, dependencies: AcpAccountProbeDependencies): Promise<AcpAccount> {
+async function runProbe(
+  config: AcpAccountProbeConfig,
+  dependencies: AcpAccountProbeDependencies,
+): Promise<{ account: AcpAccount; models: { values: ProviderModelOption[]; selected?: string } | null }> {
   const { preset } = config;
   const timeoutMs = dependencies.timeoutMs ?? 30_000;
   const binary = preset.command();
@@ -178,14 +182,20 @@ async function runProbe(config: AcpAccountProbeConfig, dependencies: AcpAccountP
     }, timeoutMs) as { agentCapabilities?: { sessionCapabilities?: { close?: unknown } } };
     const session = await client.call('session/new', { cwd, mcpServers: [] }, timeoutMs) as AcpSessionResult;
     probeSessionId = typeof session.sessionId === 'string' && session.sessionId ? session.sessionId : null;
-    extractAcpModels(session, preset);
+    const models = parseAcpModels(session);
     if (session.sessionId && init.agentCapabilities?.sessionCapabilities?.close) {
       await client.call('session/close', { sessionId: session.sessionId }, 5_000).catch(() => undefined);
     }
-    return { authenticated: Boolean(session.sessionId), identity: config.readIdentity?.(session) ?? null, error: null };
+    return {
+      account: { authenticated: Boolean(session.sessionId), identity: config.readIdentity?.(session) ?? null, error: null },
+      models,
+    };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    return { authenticated: false, identity: null, error: NOT_SIGNED_IN.test(message) ? config.signInHint : message };
+    return {
+      account: { authenticated: false, identity: null, error: NOT_SIGNED_IN.test(message) ? config.signInHint : message },
+      models: null,
+    };
   } finally {
     client.close();
     await terminateProbeChild(child, dependencies.killGraceMs ?? DEFAULT_KILL_GRACE_MS);
@@ -227,9 +237,14 @@ export function createAcpAccountProbe(config: AcpAccountProbeConfig): AcpAccount
       if (!options.force && inflight) return inflight;
       const generation = ++probeGeneration;
       const probeRun = runProbe(config, dependencies)
-        .then((value) => {
-          if (generation === probeGeneration) cached = { value, at: (dependencies.now ?? Date.now)() };
-          return value;
+        .then(({ account, models }) => {
+          // Only the newest probe may publish account or model state, so an older
+          // probe that settles after a forced refresh cannot overwrite either.
+          if (generation === probeGeneration) {
+            cached = { value: account, at: (dependencies.now ?? Date.now)() };
+            if (models) config.preset.updateModels?.(models.values, models.selected);
+          }
+          return account;
         })
         .finally(() => {
           if (inflight === probeRun) inflight = null;

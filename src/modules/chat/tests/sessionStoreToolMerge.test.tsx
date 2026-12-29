@@ -158,4 +158,64 @@ describe('useSessionStore tool_use reconciliation across server and realtime mes
     assert.equal(toolUses[0]?.id, 'call-row-1');
     assert.equal(toolUses[0]?.status, 'completed');
   });
+
+  it('keeps an input-bearing nonterminal update across a stale history response without regressing terminal status', async () => {
+    const emptyInputCall: NormalizedMessage = {
+      id: 'srv-tool-1',
+      kind: 'tool_use',
+      provider: 'antigravity',
+      sessionId: 'session-1',
+      toolId: 'call-99',
+      toolName: 'Run command',
+      toolInput: {},
+      status: 'in_progress',
+      timestamp: '2026-01-01T00:00:01.000Z',
+    };
+    sessionMessages.mockResolvedValueOnce(historyResponse([emptyInputCall]));
+    const { useSessionStore } = await import('@/modules/chat/hooks/useSessionStore');
+    const view = renderHook(() => useSessionStore());
+    await act(async () => {
+      await view.result.current.fetchFromServer('session-1', { limit: 20, offset: 0 });
+    });
+
+    // An older history read starts; meanwhile ACP supplies toolInput.
+    let answer!: (value: unknown) => void;
+    sessionMessages.mockReturnValueOnce(new Promise((resolve) => { answer = resolve; }));
+    let pending!: Promise<unknown>;
+    act(() => {
+      pending = view.result.current.fetchFromServer('session-1', { limit: 20, offset: 0 });
+    });
+    act(() => {
+      view.result.current.appendRealtime('session-1', {
+        id: 'live-input-2',
+        kind: 'tool_use',
+        provider: 'antigravity',
+        sessionId: 'session-1',
+        toolId: 'call-99',
+        toolInput: { command: 'npm test' },
+        status: 'in_progress',
+        timestamp: '2026-01-01T00:00:02.000Z',
+      });
+    });
+    await act(async () => {
+      answer(historyResponse([emptyInputCall]));
+      await pending;
+    });
+
+    let toolUses = toolUsesOf(view.result.current.getMessages('session-1'));
+    assert.equal(toolUses.length, 1);
+    assert.deepEqual(toolUses[0]?.toolInput, { command: 'npm test' });
+    assert.equal(toolUses[0]?.status, 'in_progress');
+
+    // A terminal history snapshot keeps its completed status while retaining the richer input.
+    const terminalEmptyInput: NormalizedMessage = { ...emptyInputCall, status: 'completed' };
+    sessionMessages.mockResolvedValueOnce(historyResponse([terminalEmptyInput]));
+    await act(async () => {
+      await view.result.current.fetchFromServer('session-1', { limit: 20, offset: 0 });
+    });
+    toolUses = toolUsesOf(view.result.current.getMessages('session-1'));
+    assert.equal(toolUses.length, 1);
+    assert.equal(toolUses[0]?.status, 'completed');
+    assert.deepEqual(toolUses[0]?.toolInput, { command: 'npm test' });
+  });
 });

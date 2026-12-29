@@ -271,26 +271,50 @@ test('a signed-out probe uses the sign-in hint and a short cache', async () => {
   assert.match(other.error ?? '', /agent crashed/);
 });
 
-test('an older probe that settles after a forced refresh does not overwrite its result', async () => {
-  const probe = createAcpAccountProbe({ preset: fakePreset(), signInHint: 'hint' });
+test('an older probe that settles after a forced refresh does not overwrite its account or models', async () => {
+  const cache = createAcpModelCache({ OPTIONS: [{ value: 'initial', label: 'Initial' }], DEFAULT: 'initial' });
+  const probe = createAcpAccountProbe({
+    preset: { ...fakePreset(), updateModels: cache.update },
+    signInHint: 'hint',
+  });
   let releaseFirst!: () => void;
   const firstHeld = new Promise<void>((resolve) => { releaseFirst = resolve; });
-  // Spawn 1 is signed out and held on session/new; spawn 2 (the forced refresh) is signed in.
+  let markFirstReachedSessionNew!: () => void;
+  const firstReachedSessionNew = new Promise<void>((resolve) => { markFirstReachedSessionNew = resolve; });
+  // Spawn 1 is signed out and held on session/new (with stale models); spawn 2 (forced) is signed in with fresh models.
   const agent = fakeAgent(
-    (method, spawn) => (spawn === 1 ? signedOut(method) : signedIn(method)),
+    (method, spawn) => {
+      if (method === 'session/new') {
+        return spawn === 1
+          ? { result: { sessionId: 'stale-probe', models: { availableModels: [{ modelId: 'stale-model', name: 'Stale' }], currentModelId: 'stale-model' } } }
+          : { result: { sessionId: 'fresh-probe', models: { availableModels: [{ modelId: 'fresh-model', name: 'Fresh' }], currentModelId: 'fresh-model' } } };
+      }
+      return spawn === 1 ? signedOut(method) : signedIn(method);
+    },
     [],
-    (spawn, method) => (spawn === 1 && method === 'session/new' ? firstHeld : undefined),
+    (spawn, method) => {
+      if (spawn === 1 && method === 'session/new') {
+        markFirstReachedSessionNew();
+        return firstHeld;
+      }
+      return undefined;
+    },
   );
   const deps = { spawnProcess: agent.spawnProcess, now: () => 0, deleteSession: noDelete };
 
   const older = probe.get({}, deps);
+  // Wait for spawn 1 to reach session/new before starting the forced refresh so
+  // concurrent mkdtemp completion order cannot reverse the two spawns.
+  await firstReachedSessionNew;
   const forced = await probe.get({ force: true }, deps);
   assert.equal(forced.authenticated, true);
+  assert.equal(cache.get().DEFAULT, 'fresh-model');
   releaseFirst();
-  assert.equal((await older).authenticated, false, 'the older caller still gets its own answer');
+  assert.equal((await older).authenticated, true, 'the older caller still gets its own answer');
 
   const next = await probe.get({}, deps);
   assert.equal(next.authenticated, true, 'the cache keeps the newer forced result');
+  assert.equal(cache.get().DEFAULT, 'fresh-model', 'the model cache keeps the newer forced models');
   assert.equal(agent.spawns(), 2);
 });
 

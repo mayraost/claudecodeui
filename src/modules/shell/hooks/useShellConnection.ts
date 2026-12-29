@@ -22,6 +22,7 @@ type UseShellConnectionOptions = {
   initialCommandRef: MutableRefObject<string | null | undefined>;
   isPlainShellRef: MutableRefObject<boolean>;
   getBypassPermissionsForProviderRef: MutableRefObject<(provider: string) => boolean>;
+  onBypassConfirmedRef?: MutableRefObject<((provider: string, enabled: boolean) => void) | undefined>;
   isDarkModeRef: MutableRefObject<boolean>;
   onProcessCompleteRef: MutableRefObject<((exitCode: number) => void) | null | undefined>;
   isInitialized: boolean;
@@ -50,6 +51,7 @@ export function useShellConnection({
   initialCommandRef,
   isPlainShellRef,
   getBypassPermissionsForProviderRef,
+  onBypassConfirmedRef,
   isDarkModeRef,
   onProcessCompleteRef,
   isInitialized,
@@ -126,9 +128,17 @@ export function useShellConnection({
       if (message.type === 'claude_theme') {
         const { colorScheme } = message;
         setClaudeLaunchColorScheme(colorScheme === 'light' || colorScheme === 'dark' ? colorScheme : null);
+        return;
+      }
+
+      if (message.type === 'shell_bypass') {
+        const { provider: confirmedProvider, bypassPermissions } = message;
+        if (typeof confirmedProvider === 'string' && typeof bypassPermissions === 'boolean') {
+          onBypassConfirmedRef?.current?.(confirmedProvider, bypassPermissions);
+        }
       }
     },
-    [handleProcessCompletion, onOutputRef, terminalRef],
+    [handleProcessCompletion, onBypassConfirmedRef, onOutputRef, terminalRef],
   );
 
   const connectWebSocket = useCallback(

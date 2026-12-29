@@ -58,11 +58,12 @@ describe('useShellBypassPermissions', () => {
     expect(view.result.current.bypassPermissions).toBe(false);
   });
 
-  it('keeps showing the launch-time choice when the saved setting changes under a running CLI', () => {
+  it('keeps showing the server-confirmed launch choice when the saved setting changes under a running CLI', () => {
     const view = renderHook(() => useShellBypassPermissions('claude'));
 
+    expect(view.result.current.getBypassPermissionsForProvider('claude')).toBe(true);
     act(() => {
-      expect(view.result.current.getBypassPermissionsForProvider('claude')).toBe(true);
+      view.result.current.recordLaunchedBypassPermissions('claude', true);
     });
 
     // The user turns skip permissions off in Settings; the running CLI keeps bypass.
@@ -72,24 +73,37 @@ describe('useShellBypassPermissions', () => {
     view.rerender();
     expect(view.result.current.bypassPermissions).toBe(true);
 
-    // The toggle flips the active choice, and the restart launches with it.
+    // Requesting a next-launch value does NOT overwrite the active PTY indicator until the server confirms.
+    expect(view.result.current.getBypassPermissionsForProvider('claude')).toBe(false);
+    expect(view.result.current.bypassPermissions).toBe(true);
+
+    // Reattaching a retained PTY started with bypass=true keeps the indicator enabled.
+    act(() => {
+      view.result.current.recordLaunchedBypassPermissions('claude', true);
+    });
+    expect(view.result.current.bypassPermissions).toBe(true);
+
+    // The toggle flips the active choice, and a confirmed restart applies the new choice.
     act(() => view.result.current.toggleBypassPermissions());
     expect(view.result.current.bypassPermissions).toBe(false);
+    expect(view.result.current.getBypassPermissionsForProvider('claude')).toBe(false);
     act(() => {
-      expect(view.result.current.getBypassPermissionsForProvider('claude')).toBe(false);
+      view.result.current.recordLaunchedBypassPermissions('claude', false);
     });
     expect(view.result.current.bypassPermissions).toBe(false);
   });
 
-  it('applies the saved setting again at the next launch', () => {
-    const view = renderHook(() => useShellBypassPermissions('claude'));
-    act(() => { view.result.current.getBypassPermissionsForProvider('claude'); });
+  it('applies the saved setting again when confirmed on the next launch', () => {
+    const view = renderHook(() => useShellBypassPermissions('antigravity'));
+    act(() => { view.result.current.recordLaunchedBypassPermissions('antigravity', true); });
 
     readPreference.mockImplementation((key, fallback) => (
-      key === 'claudePermissions' ? { skipPermissions: false } as typeof fallback : fallback
+      key === 'antigravityPermissions' ? { skipPermissions: false } as typeof fallback : fallback
     ));
+    expect(view.result.current.getBypassPermissionsForProvider('antigravity')).toBe(false);
+    expect(view.result.current.bypassPermissions).toBe(true);
     act(() => {
-      expect(view.result.current.getBypassPermissionsForProvider('claude')).toBe(false);
+      view.result.current.recordLaunchedBypassPermissions('antigravity', false);
     });
     expect(view.result.current.bypassPermissions).toBe(false);
   });

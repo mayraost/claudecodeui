@@ -19,6 +19,7 @@ import type {
   McpScope,
   ProviderAuthStatus,
   ProviderCurrentActiveModel,
+  ProviderModelOption,
   ProviderModelsDefinition,
   ProviderMcpServer,
   ProviderSkillSource,
@@ -65,6 +66,8 @@ export type AcpProviderDefinition = {
   mcpConfig: string[];
   /** Replaces the default MCP provider for agents with a different config layout. */
   createMcp?(provider: LLMProvider): IProviderMcp;
+  /** Optional CLI-based model discovery (avoids creating an ACP probe session). */
+  discoverModels?(): Promise<{ values: ProviderModelOption[]; selected?: string }>;
   /** Skill roots: project-relative and home-relative directories. */
   skillDirs: { project: string[]; user: string[] };
 };
@@ -103,19 +106,60 @@ class AcpProviderAuth implements IProviderAuth {
   }
 }
 
+const MODEL_DISCOVERY_TTL_MS = 5 * 60_000;
+const MODEL_DISCOVERY_EMPTY_TTL_MS = 15_000;
+
 class AcpProviderModels implements IProviderModels {
   private readonly cache: AcpModelCache;
+  private readonly discover?: () => Promise<{ values: ProviderModelOption[]; selected?: string }>;
+  private expiresAt = 0;
+  private inflight: Promise<ProviderModelsDefinition> | null = null;
 
-  constructor(cache: AcpModelCache) {
+  constructor(
+    cache: AcpModelCache,
+    discover?: () => Promise<{ values: ProviderModelOption[]; selected?: string }>,
+  ) {
     this.cache = cache;
+    this.discover = discover;
+  }
+
+  private runDiscovery(): Promise<ProviderModelsDefinition> {
+    if (!this.discover) return Promise.resolve(this.cache.get());
+    this.inflight ??= this.discover()
+      .catch((): { values: ProviderModelOption[]; selected?: string } => ({ values: [] }))
+      .then((result) => {
+        if (result.values.length > 0) {
+          this.cache.update(result.values, result.selected);
+          this.expiresAt = Date.now() + MODEL_DISCOVERY_TTL_MS;
+        } else {
+          this.expiresAt = Date.now() + MODEL_DISCOVERY_EMPTY_TTL_MS;
+        }
+        return this.cache.get();
+      })
+      .finally(() => {
+        this.inflight = null;
+      });
+    return this.inflight;
   }
 
   async getSupportedModels(): Promise<ProviderModelsDefinition> {
+    if (!this.discover) return this.cache.get();
+    if (!this.cache.hasDiscovered() && this.expiresAt === 0) {
+      return this.runDiscovery();
+    }
+    if (Date.now() >= this.expiresAt) {
+      void this.runDiscovery();
+    }
     return this.cache.get();
   }
 
+  async refreshSupportedModels(): Promise<ProviderModelsDefinition> {
+    if (!this.discover) return this.cache.get();
+    return this.runDiscovery();
+  }
+
   async getCurrentActiveModel(): Promise<ProviderCurrentActiveModel> {
-    return { model: this.cache.get().DEFAULT };
+    return { model: (await this.getSupportedModels()).DEFAULT };
   }
 }
 
@@ -200,7 +244,7 @@ export class AcpProvider extends AbstractProvider {
     const id = definition.preset.provider;
     super(id);
     this.runtime = createAcpRuntime(definition.preset);
-    this.models = new AcpProviderModels(definition.models);
+    this.models = new AcpProviderModels(definition.models, definition.discoverModels);
     this.mcp = definition.createMcp?.(id) ?? new AcpJsonMcpProvider(id, definition.mcpConfig);
     this.auth = new AcpProviderAuth(definition);
     this.skills = new AcpSkillsProvider(id, definition.skillDirs);

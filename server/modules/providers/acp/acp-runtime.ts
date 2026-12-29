@@ -15,6 +15,7 @@ import type {
   AnyRecord,
   LLMProvider,
   NormalizedMessage,
+  ProviderModelOption,
   ProviderPermissionDecision,
   ProviderRuntimeWriter,
 } from '@/shared/types.js';
@@ -36,7 +37,7 @@ export type AcpProviderPreset = {
     env: NodeJS.ProcessEnv;
     stdio: ['pipe', 'pipe', 'pipe'];
   }): ChildProcess;
-  updateModels?(values: Array<{ value: string; label: string }>, selected?: string): void;
+  updateModels?(values: ProviderModelOption[], selected?: string): void;
   /** Test hook: overrides transcript persistence. */
   appendTranscript?(sessionId: string, message: NormalizedMessage): Promise<void>;
   /** Test hook: overrides the post-settle continuation deadline. */
@@ -151,18 +152,82 @@ export function normalizeAcpUpdate(
   }
 }
 
-export function extractAcpModels(result: AcpSessionResult, preset: AcpProviderPreset): void {
+const EFFORT_SUFFIX_ORDER = ['low', 'medium', 'high', 'xhigh'] as const;
+const EFFORT_SUFFIX_PATTERN = /^(.*)-(low|medium|high|xhigh)$/;
+
+/**
+ * Parses an ACP `session/new` (or `session/resume`) response into deduplicated
+ * CloudCLI model options. When the agent provides `configOptions` with id
+ * `model`, those base IDs are authoritative and variant entries in
+ * `models.availableModels` (e.g. `gemini-4-neon-high`) are folded into each
+ * model's per-model `effort` metadata instead of duplicating rows.
+ */
+export function parseAcpModels(result: AcpSessionResult): { values: ProviderModelOption[]; selected?: string } {
   const direct = result.models?.availableModels ?? [];
   const modelConfig = result.configOptions?.find((entry) => entry.id === 'model');
-  const values = direct.map((entry) => ({
+  const modelConfigOptions = (modelConfig?.options ?? []).filter((option) => Boolean(option.value));
+
+  if (modelConfigOptions.length > 0) {
+    const thoughtConfig = result.configOptions?.find((entry) => entry.id === 'thought_level');
+    const thoughtOrder = (thoughtConfig?.options ?? [])
+      .map((option) => option.value)
+      .filter((value): value is string => Boolean(value));
+    const allowedEfforts = new Set<string>(thoughtOrder.length > 0 ? thoughtOrder : EFFORT_SUFFIX_ORDER);
+    const effortRank = (value: string): number => {
+      const idx = thoughtOrder.length > 0
+        ? thoughtOrder.indexOf(value)
+        : EFFORT_SUFFIX_ORDER.indexOf(value as (typeof EFFORT_SUFFIX_ORDER)[number]);
+      return idx === -1 ? Number.MAX_SAFE_INTEGER : idx;
+    };
+
+    const variantsByBase = new Map<string, string[]>();
+    for (const entry of direct) {
+      const modelId = entry.modelId ?? '';
+      const match = modelId.match(EFFORT_SUFFIX_PATTERN);
+      if (!match) continue;
+      const [, baseId, effort] = match;
+      if (!baseId || !effort || !allowedEfforts.has(effort)) continue;
+      const list = variantsByBase.get(baseId) ?? [];
+      if (!list.includes(effort)) list.push(effort);
+      variantsByBase.set(baseId, list);
+    }
+
+    const values: ProviderModelOption[] = modelConfigOptions.map((option) => {
+      const value = option.value!;
+      const label = option.name || value;
+      const levels = variantsByBase.get(value);
+      if (!levels || levels.length === 0) {
+        return { value, label };
+      }
+      levels.sort((a, b) => effortRank(a) - effortRank(b));
+      const defaultEffort = thoughtConfig?.currentValue && levels.includes(thoughtConfig.currentValue)
+        ? thoughtConfig.currentValue
+        : (levels.includes('high') ? 'high' : levels[0]);
+      return {
+        value,
+        label,
+        effort: {
+          ...(defaultEffort ? { default: defaultEffort } : {}),
+          values: levels.map((level) => ({ value: level })),
+        },
+      };
+    });
+
+    const selected = modelConfig?.currentValue && values.some((entry) => entry.value === modelConfig.currentValue)
+      ? modelConfig.currentValue
+      : result.models?.currentModelId;
+    return { values, selected };
+  }
+
+  const values: ProviderModelOption[] = direct.map((entry) => ({
     value: entry.modelId || '', label: entry.name || entry.modelId || '',
   })).filter((entry) => entry.value);
-  for (const option of modelConfig?.options ?? []) {
-    if (option.value && !values.some((entry) => entry.value === option.value)) {
-      values.push({ value: option.value, label: option.name || option.value });
-    }
-  }
-  preset.updateModels?.(values, result.models?.currentModelId ?? modelConfig?.currentValue);
+  return { values, selected: result.models?.currentModelId };
+}
+
+export function extractAcpModels(result: AcpSessionResult, preset: AcpProviderPreset): void {
+  const { values, selected } = parseAcpModels(result);
+  preset.updateModels?.(values, selected);
 }
 
 export function createAcpRuntime(preset: AcpProviderPreset): IProviderRuntime {
@@ -370,7 +435,8 @@ export function createAcpRuntime(preset: AcpProviderPreset): IProviderRuntime {
         if (!sessionId) throw new Error('ACP agent did not return a sessionId');
         active.providerSessionId = sessionId;
         writer.setSessionId?.(sessionId);
-        extractAcpModels(setup, preset);
+        const parsedModels = parseAcpModels(setup);
+        preset.updateModels?.(parsedModels.values, parsedModels.selected);
         await send(createNormalizedMessage({
           kind: 'session_created', newSessionId: sessionId, sessionId, provider,
         }));
@@ -387,9 +453,25 @@ export function createAcpRuntime(preset: AcpProviderPreset): IProviderRuntime {
           model: options.model === 'default' ? undefined : options.model as string | undefined,
           effort: options.effort === 'default' ? undefined : options.effort as string | undefined,
         };
-        const availableConfigIds = new Set(setup.configOptions?.flatMap((option) => option.id ? [option.id] : []) ?? []);
-        await setConfigOption(client, sessionId, availableConfigIds, 'model', config.model);
-        await setConfigOption(client, sessionId, availableConfigIds, 'thought_level', config.effort);
+        let activeConfigOptions = setup.configOptions ?? [];
+        const modelSetResult = await setConfigOption(client, sessionId, activeConfigOptions, 'model', config.model);
+        if (Array.isArray(modelSetResult?.configOptions)) {
+          activeConfigOptions = modelSetResult.configOptions;
+        }
+        const effectiveModelId = config.model
+          ?? activeConfigOptions.find((entry) => entry.id === 'model')?.currentValue
+          ?? parsedModels.selected;
+        const effectiveModel = effectiveModelId
+          ? parsedModels.values.find((entry) => entry.value === effectiveModelId)
+          : undefined;
+        // Skip thought_level when the selected model does not offer that effort
+        // (e.g. Orchestrator has no thinking levels; Claude Opus 5.5 omits xhigh).
+        const effortSupportedByModel = !effectiveModel
+          || !parsedModels.values.some((entry) => Boolean(entry.effort))
+          || Boolean(effectiveModel.effort?.values.some((entry) => entry.value === config.effort));
+        if (effortSupportedByModel) {
+          await setConfigOption(client, sessionId, activeConfigOptions, 'thought_level', config.effort);
+        }
         const result = record(await client.call('session/prompt', {
           sessionId, prompt: [{ type: 'text', text: command }],
         }, 30 * 60 * 1000));
@@ -467,12 +549,19 @@ export function createAcpRuntime(preset: AcpProviderPreset): IProviderRuntime {
 async function setConfigOption(
   client: AcpJsonRpcClient,
   sessionId: string,
-  availableConfigIds: ReadonlySet<string>,
+  configOptions: NonNullable<AcpSessionResult['configOptions']>,
   configId: string,
   value: unknown,
-): Promise<void> {
-  if (!availableConfigIds.has(configId) || typeof value !== 'string' || !value.trim()) return;
-  await client.call('session/set_config_option', { sessionId, configId, value }, 30_000);
+): Promise<{ configOptions?: AcpSessionResult['configOptions'] } | undefined> {
+  if (typeof value !== 'string' || !value.trim()) return undefined;
+  const option = configOptions.find((entry) => entry.id === configId);
+  if (!option) return undefined;
+  if (Array.isArray(option.options) && option.options.length > 0
+      && !option.options.some((entry) => entry.value === value)) {
+    return undefined;
+  }
+  const result = await client.call('session/set_config_option', { sessionId, configId, value }, 30_000);
+  return result && typeof result === 'object' ? result as { configOptions?: AcpSessionResult['configOptions'] } : undefined;
 }
 
 function safeWorkspacePath(cwd: string, requested: string): string {

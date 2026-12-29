@@ -305,6 +305,17 @@ function isTerminalToolStatus(status: unknown): boolean {
   return status === 'completed' || status === 'failed';
 }
 
+function toolInputsMatch(serverInput: unknown, liveInput: unknown): boolean {
+  if (Object.is(serverInput, liveInput)) {
+    return true;
+  }
+  try {
+    return JSON.stringify(serverInput) === JSON.stringify(liveInput);
+  } catch {
+    return false;
+  }
+}
+
 function mergeToolUseMessage(existing: NormalizedMessage, update: NormalizedMessage): NormalizedMessage {
   return {
     ...existing,
@@ -314,7 +325,9 @@ function mergeToolUseMessage(existing: NormalizedMessage, update: NormalizedMess
     timestamp: existing.timestamp,
     toolName: existing.toolName ?? update.toolName,
     toolInput: update.toolInput ?? existing.toolInput,
-    status: update.status ?? existing.status,
+    status: isTerminalToolStatus(existing.status)
+      ? existing.status
+      : (update.status ?? existing.status),
   };
 }
 
@@ -337,8 +350,11 @@ function pruneRealtimeSupersededByServer(
         (serverMessage) => serverMessage.kind === 'tool_use' && serverMessage.toolId === message.toolId,
       );
       if (serverToolUse) {
-        // Keep a terminal live update as an override until history settles the call too.
-        return isTerminalToolStatus(message.status) && !isTerminalToolStatus(serverToolUse.status);
+        // Keep a terminal live update until history settles the call, and keep
+        // an input-bearing live update until history confirms the same input.
+        const keepsTerminalStatus = isTerminalToolStatus(message.status) && !isTerminalToolStatus(serverToolUse.status);
+        const keepsToolInput = message.toolInput !== undefined && !toolInputsMatch(serverToolUse.toolInput, message.toolInput);
+        return keepsTerminalStatus || keepsToolInput;
       }
     }
 
@@ -394,7 +410,9 @@ function computeMerged(server: NormalizedMessage[], realtime: NormalizedMessage[
       const serverIndex = serverToolUseIndexById.get(message.toolId);
       if (serverIndex !== undefined) {
         const serverToolUse = reconciledServer[serverIndex]!;
-        if (!isTerminalToolStatus(serverToolUse.status)) {
+        const shouldApplyStatus = !isTerminalToolStatus(serverToolUse.status);
+        const shouldApplyInput = message.toolInput !== undefined && !toolInputsMatch(serverToolUse.toolInput, message.toolInput);
+        if (shouldApplyStatus || shouldApplyInput) {
           reconciledServer[serverIndex] = mergeToolUseMessage(serverToolUse, message);
         }
         continue;

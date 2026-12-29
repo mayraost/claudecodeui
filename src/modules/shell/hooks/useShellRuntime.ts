@@ -15,6 +15,7 @@ type UseShellRuntimeOptions = {
   initialCommand: string | null | undefined;
   isPlainShell: boolean;
   getBypassPermissionsForProvider: (provider: string) => boolean;
+  onBypassConfirmed?: (provider: string, enabled: boolean) => void;
   minimal: boolean;
   autoConnect: boolean;
   isRestarting: boolean;
@@ -43,6 +44,7 @@ export function useShellRuntime({
   initialCommand,
   isPlainShell,
   getBypassPermissionsForProvider,
+  onBypassConfirmed,
   minimal,
   autoConnect,
   isRestarting,
@@ -61,6 +63,7 @@ export function useShellRuntime({
   const initialCommandRef = useRef(initialCommand);
   const isPlainShellRef = useRef(isPlainShell);
   const getBypassPermissionsForProviderRef = useRef(getBypassPermissionsForProvider);
+  const onBypassConfirmedRef = useRef(onBypassConfirmed);
   const isDarkModeRef = useRef(isDarkMode);
   const onProcessCompleteRef = useRef(onProcessComplete);
   const lastSessionIdRef = useRef<string | null>(selectedSession?.id ?? null);
@@ -73,6 +76,7 @@ export function useShellRuntime({
     initialCommandRef.current = initialCommand;
     isPlainShellRef.current = isPlainShell;
     getBypassPermissionsForProviderRef.current = getBypassPermissionsForProvider;
+    onBypassConfirmedRef.current = onBypassConfirmed;
     isDarkModeRef.current = isDarkMode;
     onProcessCompleteRef.current = onProcessComplete;
   }, [
@@ -82,6 +86,7 @@ export function useShellRuntime({
     initialCommand,
     isPlainShell,
     getBypassPermissionsForProvider,
+    onBypassConfirmed,
     isDarkMode,
     onProcessComplete,
   ]);
@@ -129,6 +134,7 @@ export function useShellRuntime({
     initialCommandRef,
     isPlainShellRef,
     getBypassPermissionsForProviderRef,
+    onBypassConfirmedRef,
     isDarkModeRef,
     onProcessCompleteRef,
     isInitialized,

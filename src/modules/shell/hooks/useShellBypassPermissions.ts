@@ -35,18 +35,24 @@ export function useShellBypassPermissions(provider: string) {
     return override !== undefined ? override : readProviderBypassPermission(targetProvider);
   }, []);
 
-  /** Called when a CLI is (re)launched: returns its bypass flag and records it as the active choice. */
+  /** Called when a CLI launch is requested: returns the next-launch bypass flag without relabeling active PTY state. */
   const getBypassPermissionsForProvider = useCallback((targetProvider: string): boolean => {
     if (!isShellBypassProvider(targetProvider)) {
       return false;
     }
-    const value = readNextLaunchChoice(targetProvider);
-    if (launchedRef.current[targetProvider] !== value) {
-      launchedRef.current = { ...launchedRef.current, [targetProvider]: value };
+    return readNextLaunchChoice(targetProvider);
+  }, [readNextLaunchChoice]);
+
+  /** Called when the server confirms the bypass choice of a launched or reattached PTY. */
+  const recordLaunchedBypassPermissions = useCallback((targetProvider: string, enabled: boolean): void => {
+    if (!isShellBypassProvider(targetProvider)) {
+      return;
+    }
+    if (launchedRef.current[targetProvider] !== enabled) {
+      launchedRef.current = { ...launchedRef.current, [targetProvider]: enabled };
       setLaunched(launchedRef.current);
     }
-    return value;
-  }, [readNextLaunchChoice]);
+  }, []);
 
   const supportsBypassPermissions = isShellBypassProvider(provider);
   const bypassPermissions = supportsBypassPermissions
@@ -66,7 +72,7 @@ export function useShellBypassPermissions(provider: string) {
     overridesRef.current = nextOverrides;
     setOverrides(nextOverrides);
     // The toggle restarts a running CLI with the new choice (or applies at the next
-    // launch), so show the new choice now; the relaunch records it again.
+    // launch), so show the new choice now; the server confirmation records it again.
     const { [provider]: _replaced, ...otherLaunched } = launchedRef.current;
     launchedRef.current = otherLaunched;
     setLaunched(otherLaunched);
@@ -77,5 +83,6 @@ export function useShellBypassPermissions(provider: string) {
     supportsBypassPermissions,
     toggleBypassPermissions,
     getBypassPermissionsForProvider,
+    recordLaunchedBypassPermissions,
   };
 }

@@ -41,6 +41,8 @@ type PtySessionEntry = {
   // program. A running CLI keeps its launch-time colours, so a reattaching
   // client needs this, not its own current theme, to know if they differ.
   claudeColorScheme: ShellColorScheme | null;
+  bypassProvider: string | null;
+  bypassPermissions: boolean | null;
 };
 
 const ptySessionsMap = new Map<string, PtySessionEntry>();
@@ -106,6 +108,16 @@ function extractUrlsFromText(value: string): string[] {
 function sendClaudeColorScheme(ws: WebSocket, colorScheme: ShellColorScheme | null): void {
   if (colorScheme && ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify({ type: 'claude_theme', colorScheme }));
+  }
+}
+
+function sendShellBypassPermissions(
+  ws: WebSocket,
+  provider: string | null,
+  bypassPermissions: boolean | null,
+): void {
+  if (provider && bypassPermissions !== null && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({ type: 'shell_bypass', provider, bypassPermissions }));
   }
 }
 
@@ -722,6 +734,7 @@ export function handleShellConnection(
           }
 
           existingSession.ws = ws;
+          sendShellBypassPermissions(ws, existingSession.bypassProvider, existingSession.bypassPermissions);
           sendClaudeColorScheme(ws, existingSession.claudeColorScheme);
           return;
         }
@@ -776,6 +789,11 @@ export function handleShellConnection(
           },
         });
 
+        const bypassProvider = !isPlainShell && (provider === 'claude' || provider === 'antigravity')
+          ? provider
+          : null;
+        const bypassPermissions = bypassProvider ? readBoolean(data.bypassPermissions) : null;
+
         ptySessionsMap.set(ptySessionKey, {
           pty: shellProcess,
           ws,
@@ -785,6 +803,8 @@ export function handleShellConnection(
           projectPath,
           sessionId,
           claudeColorScheme,
+          bypassProvider,
+          bypassPermissions,
         });
 
         shellProcess.onData((chunk) => {
@@ -904,6 +924,7 @@ export function handleShellConnection(
             : `\x1b[36mStarting new ${providerName} session in: ${projectPath}\x1b[0m\r\n`;
         }
 
+        sendShellBypassPermissions(ws, bypassProvider, bypassPermissions);
         ws.send(
           JSON.stringify({
             type: 'output',
