@@ -356,3 +356,13 @@ test('names a tool row whose ACP update arrived without its tool_call, and toler
   assert.equal(row?.toolName, 'Tool');
   assert.equal(row?.toolResult?.content, '');
 });
+
+test('forwards canEdit and canFork capability flags on normalized messages', () => {
+  const firstUser = message('u1', { kind: 'text', role: 'user', content: 'first', canEdit: true, canFork: false });
+  const lastUser = message('u2', { kind: 'text', role: 'user', content: 'last', canEdit: false, canFork: true });
+  const rows = normalizedToChatMessages([firstUser, lastUser]);
+  assert.equal(rows[0]?.canEdit, true);
+  assert.equal(rows[0]?.canFork, false);
+  assert.equal(rows[1]?.canEdit, false);
+  assert.equal(rows[1]?.canFork, true);
+});

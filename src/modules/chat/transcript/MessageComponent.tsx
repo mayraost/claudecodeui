@@ -217,7 +217,7 @@ const MessageComponent = memo(({ message, prevMessage, createDiff, onFileOpen, s
                   </Markdown>
                 </div>
                 <div className="mt-1 flex items-center justify-end gap-1 text-xs text-muted-foreground">
-                  {onEditMessage && message.transcriptAnchorId && (
+                  {onEditMessage && message.transcriptAnchorId && message.canEdit !== false && (
                     <button
                       type="button"
                       onClick={() => onEditMessage(message)}
@@ -228,7 +228,7 @@ const MessageComponent = memo(({ message, prevMessage, createDiff, onFileOpen, s
                       <PencilIcon className="h-3.5 w-3.5" />
                     </button>
                   )}
-                  {onForkFromMessage && message.transcriptAnchorId && (
+                  {onForkFromMessage && message.transcriptAnchorId && message.canFork !== false && (
                     <button
                       type="button"
                       onClick={() => onForkFromMessage(message)}

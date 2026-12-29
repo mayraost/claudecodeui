@@ -407,6 +407,8 @@ export function normalizedToChatMessages(messages: NormalizedMessage[]): ChatMes
       // Carried through so a rendered user bubble can address its own
       // transcript row when the user edits or forks from it.
       transcriptAnchorId: msg.transcriptAnchorId,
+      canEdit: msg.canEdit,
+      canFork: msg.canFork,
       compact: msg.compact,
       contextCleared: msg.contextCleared,
       // Set by the provider only on an assistant reply, and only when it knows

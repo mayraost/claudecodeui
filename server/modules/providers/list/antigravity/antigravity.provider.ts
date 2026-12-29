@@ -3,6 +3,11 @@ import { AcpProvider, type AcpProviderDefinition } from '@/modules/providers/acp
 import { antigravityAccountProbe } from './antigravity-account.js';
 import { antigravityModelCache, discoverAntigravityModels } from './antigravity-model-cache.js';
 import { antigravityPreset, resolveAntigravityBinary } from './antigravity-preset.js';
+import {
+  AntigravityForkProvider,
+  AntigravitySessionSynchronizer,
+  readAntigravityBrainHistory,
+} from './antigravity-sessions.js';
 
 export const antigravityDefinition: AcpProviderDefinition = {
   preset: antigravityPreset,
@@ -12,6 +17,15 @@ export const antigravityDefinition: AcpProviderDefinition = {
   account: antigravityAccountProbe,
   authMethod: 'agy',
   mcpConfig: ['.gemini', 'config', 'mcp_config.json'],
+  mcpTransports: ['stdio', 'http'],
+  httpUrlField: 'serverUrl',
+  sessions: {
+    readFallbackTranscript: readAntigravityBrainHistory,
+    annotateAnchors: true,
+    supportsAnchorEditing: true,
+  },
+  createFork: (sessions) => new AntigravityForkProvider(antigravityPreset, sessions),
+  createSessionSynchronizer: () => new AntigravitySessionSynchronizer(),
   skillDirs: { project: ['.agents', 'skills'], user: ['.gemini', 'config', 'skills'] },
 };
 

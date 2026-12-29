@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import type { ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { readFile, rm } from 'node:fs/promises';
+import { readFile, rm, mkdtemp, writeFile, mkdir } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
@@ -10,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { AcpJsonRpcClient } from '@/modules/providers/acp/acp-json-rpc.client.js';
 import {
   acpTranscript,
+  buildAcpPromptBlocks,
   createAcpRuntime,
   normalizeAcpUpdate,
   type AcpProviderPreset,
@@ -826,4 +828,145 @@ test('ACP steering wakes post-settle background tool wait and runs steered promp
 
   assert.equal(promptCount, 2);
   assert.equal(messages.find((m) => m.kind === 'complete')?.exitCode, 0);
+});
+
+test('ACP runtime sends image and file blocks in run and steer and honors resumeFromScratch', async () => {
+  const scratchDir = await mkdtemp(path.join(os.tmpdir(), 'acp-media-'));
+  const sessionId = `media-${Date.now()}`;
+  const resumeMethods: string[] = [];
+  const promptPayloads: Array<Array<Record<string, unknown>>> = [];
+  let promptCalls = 0;
+
+  try {
+    const imgPath = path.join(scratchDir, 'shot.png');
+    const txtPath = path.join(scratchDir, 'notes.txt');
+    const binPath = path.join(scratchDir, 'blob.bin');
+    await writeFile(imgPath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+    await writeFile(txtPath, 'hello embedded file\n', 'utf8');
+    await writeFile(binPath, Buffer.from([0x00, 0x01, 0x02]));
+
+    const built = await buildAcpPromptBlocks(
+      'inspect these',
+      {
+        images: [{ path: imgPath, mimeType: 'image/png', name: 'shot.png' }],
+        files: [
+          { path: txtPath, mimeType: 'text/plain', name: 'notes.txt' },
+          { path: binPath, mimeType: 'application/octet-stream', name: 'blob.bin' },
+        ],
+      },
+      scratchDir,
+    );
+    assert.equal(built.blocks[0]?.type, 'text');
+    assert.ok(String((built.blocks[0] as { text?: string }).text).includes('<files_input>'));
+    assert.equal(built.blocks[1]?.type, 'image');
+    assert.equal(built.blocks[2]?.type, 'resource');
+    assert.equal(built.blocks[3]?.type, 'resource_link');
+
+    const scripted = scriptedChild((frame, { send }) => {
+      if (frame.method === 'initialize') send({ id: frame.id, result: { protocolVersion: 1 } });
+      if (frame.method === 'session/new' || frame.method === 'session/resume') {
+        resumeMethods.push(frame.method);
+        send({ id: frame.id, result: { sessionId } });
+      }
+      if (frame.method === 'session/prompt') {
+        promptCalls += 1;
+        const prompt = (frame.params as { prompt?: Array<Record<string, unknown>> })?.prompt ?? [];
+        promptPayloads.push(prompt);
+        if (promptCalls === 1) {
+          // Wait until steer prompt arrives before completing first run.
+          setTimeout(() => send({ id: frame.id, result: { stopReason: 'end_turn' } }), 40);
+        } else {
+          send({ id: frame.id, result: { stopReason: 'end_turn' } });
+        }
+      }
+    });
+
+    const persisted: NormalizedMessage[] = [];
+    const runtime = createAcpRuntime({
+      ...antigravityPreset,
+      command: () => 'fake-acp',
+      assertAvailable: undefined,
+      spawnProcess: () => scripted.child,
+      appendTranscript: async (_sid, message) => {
+        persisted.push(message);
+      },
+    });
+
+    const { messages, writer } = collectingWriter();
+    const runPromise = runtime.run(
+      'check files',
+      {
+        sessionId: 'app-media',
+        cwd: scratchDir,
+        resumeFromScratch: true,
+        images: [{ path: imgPath, mimeType: 'image/png', name: 'shot.png' }],
+        files: [{ path: txtPath, mimeType: 'text/plain', name: 'notes.txt' }],
+      },
+      writer,
+      { ...runtimeContext, resolveProviderSessionId: () => 'old-provider-session' },
+    );
+
+    await waitFor(() => promptPayloads.length >= 1);
+    const steered = await runtime.steer?.('app-media', 'also look here', {
+      messageId: 'steer-media-1',
+      images: [{ path: imgPath, mimeType: 'image/png', name: 'shot.png' }],
+    });
+    assert.equal(steered, true);
+    await runPromise;
+
+    assert.deepEqual(resumeMethods, ['session/new'], 'resumeFromScratch must bypass session/resume');
+    assert.equal(promptPayloads.length, 2);
+    assert.equal(promptPayloads[0]?.some((b) => b.type === 'image'), true);
+    assert.equal(promptPayloads[0]?.some((b) => b.type === 'resource'), true);
+    assert.equal(promptPayloads[1]?.some((b) => b.type === 'image'), true);
+    const persistedUser = persisted.find((m) => m.kind === 'text' && m.role === 'user' && m.content === 'check files');
+    assert.ok(Array.isArray(persistedUser?.images) && persistedUser.images.length === 1);
+    assert.ok(Array.isArray(persistedUser?.files) && persistedUser.files.length === 1);
+    const echoedSteer = messages.find((m) => m.id === 'steer-media-1');
+    assert.ok(Array.isArray(echoedSteer?.images) && echoedSteer.images.length === 1);
+  } finally {
+    await rm(scratchDir, { recursive: true, force: true });
+  }
+});
+
+test('AcpSessionsProvider collapses thinking chunks, exposes tokenUsage, and gates edit/fork anchors', async () => {
+  const scratchDir = await mkdtemp(path.join(os.tmpdir(), 'acp-history-collapse-'));
+  const transcriptPath = path.join(scratchDir, 's.jsonl');
+  try {
+    const rows = [
+      { id: 'u1', kind: 'text', role: 'user', content: 'first', sessionId: 's', provider: 'antigravity', timestamp: '2026-01-01T00:00:01Z' },
+      { kind: 'thinking', role: 'assistant', content: 'step ', sessionId: 's', provider: 'antigravity', timestamp: '2026-01-01T00:00:02Z' },
+      { kind: 'thinking', role: 'assistant', content: 'one', sessionId: 's', provider: 'antigravity', timestamp: '2026-01-01T00:00:03Z' },
+      { kind: 'stream_delta', content: 'reply ', sessionId: 's', provider: 'antigravity', timestamp: '2026-01-01T00:00:04Z' },
+      { kind: 'stream_delta', content: 'one', sessionId: 's', provider: 'antigravity', timestamp: '2026-01-01T00:00:05Z' },
+      { id: 'u2', kind: 'text', role: 'user', content: 'second', sessionId: 's', provider: 'antigravity', timestamp: '2026-01-01T00:00:06Z' },
+      { kind: 'status', text: 'token_budget', tokenBudget: { used: 300, total: 1000 }, sessionId: 's', provider: 'antigravity' },
+      { kind: 'status', text: 'token_budget', tokenBudget: { used: 300, total: 1000, inputTokens: 200, outputTokens: 100, totalTokens: 300 }, sessionId: 's', provider: 'antigravity' },
+    ];
+    await writeFile(transcriptPath, `${rows.map((r) => JSON.stringify(r)).join('\n')}\n`, 'utf8');
+
+    const sessions = new AcpSessionsProvider('antigravity', {
+      annotateAnchors: true,
+      supportsAnchorEditing: true,
+    });
+    const history = await sessions.fetchHistory('app-s', { transcriptPath, limit: null, offset: 0 });
+    assert.deepEqual(history.messages.map((m) => [m.kind, m.content]), [
+      ['text', 'first'],
+      ['thinking', 'step one'],
+      ['text', 'reply one'],
+      ['text', 'second'],
+    ]);
+    assert.equal(history.messages[0]?.transcriptAnchorId, 'u1');
+    assert.equal(history.messages[0]?.canEdit, true);
+    assert.equal(history.messages[0]?.canFork, false);
+    assert.equal(history.messages[3]?.transcriptAnchorId, 'u2');
+    assert.equal(history.messages[3]?.canEdit, false);
+    assert.equal(history.messages[3]?.canFork, true);
+    const usage = history.tokenUsage as { used?: number; inputTokens?: number; outputTokens?: number } | undefined;
+    assert.equal(usage?.used, 300);
+    assert.equal(usage?.inputTokens, 200);
+    assert.equal(usage?.outputTokens, 100);
+  } finally {
+    await rm(scratchDir, { recursive: true, force: true });
+  }
 });

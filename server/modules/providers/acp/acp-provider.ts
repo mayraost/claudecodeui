@@ -6,6 +6,7 @@ import { McpProvider } from '@/modules/providers/shared/mcp/mcp.provider.js';
 import { SkillsProvider } from '@/modules/providers/shared/skills/skills.provider.js';
 import type {
   IProviderAuth,
+  IProviderFork,
   IProviderMcp,
   IProviderModels,
   IProviderRuntime,
@@ -17,6 +18,7 @@ import type {
   CliVersionProbe,
   LLMProvider,
   McpScope,
+  McpTransport,
   ProviderAuthStatus,
   ProviderCurrentActiveModel,
   ProviderModelOption,
@@ -38,7 +40,7 @@ import {
 import type { AcpAccountProbe } from './acp-account.js';
 import type { AcpModelCache } from './acp-model-cache.js';
 import { createAcpRuntime, type AcpProviderPreset } from './acp-runtime.js';
-import { AcpSessionsProvider } from './acp-sessions.provider.js';
+import { AcpSessionsProvider, type AcpSessionsOptions } from './acp-sessions.provider.js';
 
 /**
  * Everything CloudCLI needs to run one ACP agent as a provider. Adding an ACP
@@ -64,10 +66,20 @@ export type AcpProviderDefinition = {
    * default MCP provider (user scope, stdio only, Gemini-style JSON).
    */
   mcpConfig: string[];
+  /** MCP transports supported by the default JSON config provider (default: stdio). */
+  mcpTransports?: McpTransport[];
+  /** Property name holding the HTTP endpoint URL in the JSON config (default: 'url'). */
+  httpUrlField?: 'url' | 'serverUrl';
   /** Replaces the default MCP provider for agents with a different config layout. */
   createMcp?(provider: LLMProvider): IProviderMcp;
   /** Optional CLI-based model discovery (avoids creating an ACP probe session). */
   discoverModels?(): Promise<{ values: ProviderModelOption[]; selected?: string }>;
+  /** Optional history/anchor configuration for AcpSessionsProvider. */
+  sessions?: AcpSessionsOptions;
+  /** Optional session fork adapter (when the ACP agent implements session/fork). */
+  createFork?(sessions: IProviderSessions): IProviderFork;
+  /** Optional synchronizer overriding the default no-op synchronizer. */
+  createSessionSynchronizer?(provider: LLMProvider): IProviderSessionSynchronizer;
   /** Skill roots: project-relative and home-relative directories. */
   skillDirs: { project: string[]; user: string[] };
 };
@@ -163,14 +175,20 @@ class AcpProviderModels implements IProviderModels {
   }
 }
 
-/** User-scope stdio servers in an `mcpServers` JSON file (the Gemini-style layout most ACP agents use). */
+/** User-scope servers in an `mcpServers` JSON file (the Gemini-style layout ACP agents use). */
 class AcpJsonMcpProvider extends McpProvider {
   private readonly configPath: () => string;
+  private readonly httpUrlField: 'url' | 'serverUrl';
 
-  constructor(provider: LLMProvider, configPath: string[]) {
-    // ACP agents seldom advertise HTTP MCP; keep them stdio-only until one does.
-    super(provider, ['user'], ['stdio']);
+  constructor(
+    provider: LLMProvider,
+    configPath: string[],
+    supportedTransports: McpTransport[] = ['stdio'],
+    httpUrlField: 'url' | 'serverUrl' = 'url',
+  ) {
+    super(provider, ['user'], supportedTransports);
     this.configPath = () => path.join(os.homedir(), ...configPath);
+    this.httpUrlField = httpUrlField;
   }
 
   protected override getConfigLockKey(): string {
@@ -189,6 +207,15 @@ class AcpJsonMcpProvider extends McpProvider {
   }
 
   protected buildServerConfig(input: UpsertProviderMcpServerInput): Record<string, unknown> {
+    if (input.transport === 'http') {
+      if (!input.url?.trim()) {
+        throw new AppError('url is required for http MCP servers.', { code: 'MCP_URL_REQUIRED', statusCode: 400 });
+      }
+      return {
+        [this.httpUrlField]: input.url.trim(),
+        ...(input.headers && Object.keys(input.headers).length > 0 ? { headers: input.headers } : {}),
+      };
+    }
     if (!input.command?.trim()) throw new AppError('command is required for stdio MCP servers.', { code: 'MCP_COMMAND_REQUIRED', statusCode: 400 });
     return { command: input.command, args: input.args ?? [], env: input.env ?? {} };
   }
@@ -196,11 +223,30 @@ class AcpJsonMcpProvider extends McpProvider {
   protected normalizeServerConfig(scope: McpScope, name: string, rawConfig: unknown): ProviderMcpServer | null {
     if (!rawConfig || typeof rawConfig !== 'object') return null;
     const config = rawConfig as Record<string, unknown>;
-    if (typeof config.command !== 'string') return null;
-    return {
-      provider: this.provider, name, scope, transport: 'stdio', command: config.command,
-      args: readStringArray(config.args), env: readStringRecord(config.env),
-    };
+    if (typeof config.command === 'string') {
+      return {
+        provider: this.provider, name, scope, transport: 'stdio', command: config.command,
+        args: readStringArray(config.args), env: readStringRecord(config.env),
+      };
+    }
+    if (this.supportedTransports.includes('http')) {
+      const urlValue = typeof config[this.httpUrlField] === 'string'
+        ? config[this.httpUrlField] as string
+        : (typeof config.serverUrl === 'string'
+          ? config.serverUrl
+          : (typeof config.url === 'string' ? config.url : null));
+      if (urlValue) {
+        return {
+          provider: this.provider,
+          name,
+          scope,
+          transport: 'http',
+          url: urlValue,
+          headers: readStringRecord(config.headers),
+        };
+      }
+    }
+    return null;
   }
 }
 
@@ -239,16 +285,25 @@ export class AcpProvider extends AbstractProvider {
   readonly skills: IProviderSkills;
   readonly sessions: IProviderSessions;
   readonly sessionSynchronizer: IProviderSessionSynchronizer;
+  readonly fork?: IProviderFork;
 
   constructor(definition: AcpProviderDefinition) {
     const id = definition.preset.provider;
     super(id);
     this.runtime = createAcpRuntime(definition.preset);
     this.models = new AcpProviderModels(definition.models, definition.discoverModels);
-    this.mcp = definition.createMcp?.(id) ?? new AcpJsonMcpProvider(id, definition.mcpConfig);
+    this.mcp = definition.createMcp?.(id) ?? new AcpJsonMcpProvider(
+      id,
+      definition.mcpConfig,
+      definition.mcpTransports,
+      definition.httpUrlField,
+    );
     this.auth = new AcpProviderAuth(definition);
     this.skills = new AcpSkillsProvider(id, definition.skillDirs);
-    this.sessions = new AcpSessionsProvider(id);
-    this.sessionSynchronizer = new AcpSessionSynchronizer();
+    this.sessions = new AcpSessionsProvider(id, definition.sessions);
+    this.sessionSynchronizer = definition.createSessionSynchronizer?.(id) ?? new AcpSessionSynchronizer();
+    if (definition.createFork) {
+      this.fork = definition.createFork(this.sessions);
+    }
   }
 }

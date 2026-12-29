@@ -27,6 +27,10 @@ const PROVIDER_WATCH_PATHS: Array<{ provider: LLMProvider; rootPath: string }> =
     provider: 'opencode',
     rootPath: path.join(os.homedir(), '.local', 'share', 'opencode'),
   },
+  {
+    provider: 'antigravity',
+    rootPath: path.join(os.homedir(), '.gemini', 'antigravity-cli'),
+  },
 ];
 
 /**
@@ -108,6 +112,11 @@ let watcherRescheduleAfterRefresh = false;
 function isWatcherTargetFile(provider: LLMProvider, filePath: string): boolean {
   if (provider === 'opencode') {
     return path.basename(filePath) === 'opencode.db';
+  }
+  if (provider === 'antigravity') {
+    const base = path.basename(filePath);
+    return base === 'conversation_summaries.db'
+      || (base === 'transcript.jsonl' && filePath.includes(`${path.sep}brain${path.sep}`));
   }
 
   return filePath.endsWith('.jsonl');

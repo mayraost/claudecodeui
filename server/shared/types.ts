@@ -596,6 +596,10 @@ export type NormalizedMessage = {
    * has to survive a reload — never a value this app synthesized.
    */
   transcriptAnchorId?: string;
+  /** Optional per-message override disabling edit button when provider only supports editing from specific turns. */
+  canEdit?: boolean;
+  /** Optional per-message override disabling fork button when provider only supports full-session forking. */
+  canFork?: boolean;
   sessionId: string;
   timestamp: string;
   provider: LLMProvider;

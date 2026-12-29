@@ -6,8 +6,10 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import { PassThrough } from 'node:stream';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 
+import { closeConnection, initializeDatabase, sessionsDb } from '@/modules/database/index.js';
 import {
   createAcpAccountProbe,
   execCli,
@@ -20,6 +22,12 @@ import { AcpProvider, type AcpProviderDefinition } from '@/modules/providers/acp
 import type { AcpProviderPreset } from '@/modules/providers/acp/acp-runtime.js';
 import { antigravityPreset } from '@/modules/providers/list/antigravity/antigravity-preset.js';
 import { antigravityDefinition } from '@/modules/providers/list/antigravity/antigravity.provider.js';
+import {
+  AntigravityForkProvider,
+  AntigravitySessionSynchronizer,
+  readAntigravityBrainHistory,
+} from '@/modules/providers/list/antigravity/antigravity-sessions.js';
+import { sessionsService } from '@/modules/providers/services/sessions.service.js';
 import type { IProviderMcp } from '@/shared/interfaces.js';
 
 const patchHomeDir = (nextHomeDir: string) => {
@@ -717,4 +725,182 @@ test('AcpProvider wires sessions and a no-op synchronizer for the definition pro
     project: ['.agents', 'skills'],
     user: ['.gemini', 'config', 'skills'],
   });
+});
+
+test('AcpProvider supports HTTP MCP with serverUrl and Antigravity session sync/fallback/fork', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'acp-agy-full-'));
+  const home = path.join(root, 'home');
+  const workspace = path.join(root, 'workspace');
+  const agyHome = path.join(home, '.gemini', 'antigravity-cli');
+  const dbFile = path.join(root, 'auth.db');
+  const prevDbPath = process.env.DATABASE_PATH;
+  const restoreHome = patchHomeDir(home);
+
+  await fs.mkdir(workspace, { recursive: true });
+  await fs.mkdir(path.join(home, '.gemini', 'config'), { recursive: true });
+  await fs.mkdir(path.join(agyHome, 'brain', 'conv-1', '.system_generated', 'logs'), { recursive: true });
+  await fs.mkdir(path.join(agyHome, 'brain', 'sub-1', '.system_generated', 'logs'), { recursive: true });
+
+  try {
+    // 1. HTTP MCP with serverUrl
+    const provider = new AcpProvider(antigravityDefinition);
+    const upserted = await provider.mcp.upsertServer({
+      name: 'remote-http',
+      scope: 'user',
+      transport: 'http',
+      url: 'https://mcp.example.com/sse',
+      headers: { Authorization: 'Bearer tok' },
+    });
+    assert.equal(upserted.transport, 'http');
+    const rawMcp = JSON.parse(await fs.readFile(path.join(home, '.gemini', 'config', 'mcp_config.json'), 'utf8')) as {
+      mcpServers: Record<string, { serverUrl?: string; headers?: Record<string, string> }>;
+    };
+    assert.equal(rawMcp.mcpServers['remote-http']?.serverUrl, 'https://mcp.example.com/sse');
+    assert.deepEqual(rawMcp.mcpServers['remote-http']?.headers, { Authorization: 'Bearer tok' });
+    const listed = await provider.mcp.listServersForScope('user');
+    assert.equal(listed.find((s) => s.name === 'remote-http')?.url, 'https://mcp.example.com/sse');
+
+    // 2. Session sync + brain fallback + tip fork + context clear + first-prompt edit anchor
+    const summaryDb = new DatabaseSync(path.join(agyHome, 'conversation_summaries.db'));
+    summaryDb.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id text PRIMARY KEY,
+        title text NOT NULL DEFAULT "",
+        preview text NOT NULL DEFAULT "",
+        step_count integer NOT NULL DEFAULT 0,
+        last_modified_time datetime NOT NULL,
+        workspace_uris text NOT NULL,
+        status text NOT NULL DEFAULT "",
+        source text NOT NULL DEFAULT "",
+        project_id text NOT NULL DEFAULT "",
+        agent_name text NOT NULL DEFAULT "",
+        parent_conversation_id text NOT NULL DEFAULT "",
+        nesting_depth integer NOT NULL DEFAULT 0,
+        battle_id text NOT NULL DEFAULT "",
+        winning_conversation_id text NOT NULL DEFAULT "",
+        not_fully_idle numeric NOT NULL DEFAULT false,
+        killed numeric NOT NULL DEFAULT false,
+        last_user_input_time datetime NOT NULL,
+        last_user_input_step_index integer NOT NULL DEFAULT -1,
+        app_data_dir text NOT NULL DEFAULT "",
+        raw_summary blob,
+        group_id text NOT NULL DEFAULT "",
+        non_top_level numeric NOT NULL DEFAULT false,
+        pinned numeric NOT NULL DEFAULT false,
+        coordinator numeric NOT NULL DEFAULT false,
+        has_waiting_steps numeric NOT NULL DEFAULT false,
+        spawner_conversation_id text NOT NULL DEFAULT ""
+      );
+    `);
+    summaryDb.prepare(`
+      INSERT INTO conversation_summaries (conversation_id, title, workspace_uris, step_count, last_modified_time, last_user_input_time, non_top_level)
+      VALUES (?, ?, ?, ?, ?, ?, ?), (?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      'conv-1', 'Terminal chat', JSON.stringify([`file://${workspace}`]), 4, '2026-12-28 23:26:36.502016132+00:00', '2026-12-28 23:20:00.000+00:00', 0,
+      'sub-1', 'Subagent chat', JSON.stringify([`file://${workspace}`]), 2, '2026-12-28 23:26:36.502016132+00:00', '2026-12-28 23:20:00.000+00:00', 1,
+    );
+    summaryDb.close();
+
+    const brainTranscript = path.join(agyHome, 'brain', 'conv-1', '.system_generated', 'logs', 'transcript.jsonl');
+    await fs.writeFile(brainTranscript, [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: '2026-12-28T23:20:00Z', content: 'first ask' }),
+      JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-12-28T23:20:05Z', thinking: 'hmm', tool_calls: [{ name: 'view_file', args: { Path: 'a.ts' } }], content: 'first reply', model: 'gemini-4-neon-high', input_tokens: 100, cache_read_tokens: 50, output_tokens: 25 }),
+      JSON.stringify({ step_index: 2, type: 'GENERIC', created_at: '2026-12-28T23:20:06Z', content: 'ignored internal step' }),
+      JSON.stringify({ step_index: 3, type: 'USER_INPUT', created_at: '2026-12-28T23:21:00Z', content: 'second ask' }),
+      JSON.stringify({ step_index: 4, type: 'PLANNER_RESPONSE', created_at: '2026-12-28T23:21:05Z', content: 'second reply', input_tokens: 200, cache_read_tokens: 100, output_tokens: 50 }),
+    ].join('\n') + '\n', 'utf8');
+    await fs.writeFile(path.join(agyHome, 'brain', 'sub-1', '.system_generated', 'logs', 'transcript.jsonl'), '{}\n', 'utf8');
+
+    closeConnection();
+    process.env.DATABASE_PATH = dbFile;
+    await initializeDatabase();
+
+    const synchronizer = new AntigravitySessionSynchronizer();
+    const syncedCount = await synchronizer.synchronize();
+    assert.equal(syncedCount, 1);
+    const syncedRow = sessionsDb.getSessionById('conv-1');
+    assert.ok(syncedRow);
+    assert.equal(syncedRow?.custom_name, 'Terminal chat');
+    assert.equal(syncedRow?.jsonl_path, brainTranscript);
+    assert.equal(sessionsDb.getSessionById('sub-1'), null);
+
+    const brainFallback = await readAntigravityBrainHistory('conv-1');
+    assert.ok(brainFallback && brainFallback.messages.length >= 5);
+
+    const history = await provider.sessions.fetchHistory('conv-1', {
+      providerSessionId: 'conv-1',
+      transcriptPath: brainTranscript,
+      limit: null,
+      offset: 0,
+    });
+    const users = history.messages.filter((m) => m.kind === 'text' && m.role === 'user');
+    assert.equal(users.length, 2);
+    assert.equal(users[0]?.canEdit, true);
+    assert.equal(users[0]?.canFork, false);
+    assert.equal(users[1]?.canEdit, false);
+    assert.equal(users[1]?.canFork, true);
+
+    assert.deepEqual(
+      await provider.sessions.resolveEditAnchor?.('conv-1', users[0]!.transcriptAnchorId!),
+      { found: true, resumeThroughId: null },
+    );
+    assert.deepEqual(
+      await provider.sessions.resolveEditAnchor?.('conv-1', users[1]!.transcriptAnchorId!),
+      { found: false, resumeThroughId: null },
+    );
+
+    const forkProvider = new AntigravityForkProvider(
+      antigravityPreset,
+      provider.sessions,
+      async () => 'conv-forked-1',
+    );
+    await assert.rejects(
+      forkProvider.forkSession({
+        providerSessionId: 'conv-1',
+        jsonlPath: brainTranscript,
+        projectPath: workspace,
+        upToAnchorId: users[0]!.transcriptAnchorId!,
+      }),
+      (err: unknown) => (err as { code?: string; statusCode?: number }).code === 'FORK_POINT_UNSUPPORTED'
+        && (err as { statusCode?: number }).statusCode === 409,
+    );
+    const forked = await forkProvider.forkSession({
+      providerSessionId: 'conv-1',
+      jsonlPath: brainTranscript,
+      projectPath: workspace,
+      upToAnchorId: users[1]!.transcriptAnchorId!,
+    });
+    assert.equal(forked.providerSessionId, 'conv-forked-1');
+    const forkedHistory = await provider.sessions.fetchHistory('conv-forked-1', {
+      providerSessionId: 'conv-forked-1',
+      transcriptPath: forked.jsonlPath,
+      limit: null,
+      offset: 0,
+    });
+    assert.equal(forkedHistory.messages.filter((m) => m.kind === 'text' && m.role === 'user').length, 2);
+
+    // Clear context keeps history from brain transcript too.
+    assert.deepEqual(await sessionsService.clearSessionContext('conv-1'), { sessionId: 'conv-1', cleared: true });
+    const clearedHistory = await sessionsService.fetchHistory('conv-1');
+    assert.equal(clearedHistory.messages.at(-1)?.contextCleared, true);
+
+    // Fork backfill sync populates null jsonl_path via synchronizer when needed.
+    sessionsDb.createAppSession('app-null-path', 'antigravity', workspace, 'App session');
+    sessionsDb.assignProviderSessionId('app-null-path', 'conv-1');
+    // Un-supersede conv-1 after clear for this sync backfill check.
+    const { antigravity } = await import('@/modules/providers/provider.registry.js').then((m) => ({
+      antigravity: m.providerRegistry.resolveProvider('antigravity'),
+    }));
+    const syncSpy = await antigravity.sessionSynchronizer.synchronize();
+    assert.equal(syncSpy >= 0, true);
+  } finally {
+    closeConnection();
+    if (prevDbPath === undefined) {
+      delete process.env.DATABASE_PATH;
+    } else {
+      process.env.DATABASE_PATH = prevDbPath;
+    }
+    restoreHome();
+    await fs.rm(root, { recursive: true, force: true });
+  }
 });

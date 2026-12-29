@@ -180,7 +180,7 @@ async function readClearedContextSegment(
   // path — it would fall back to the session's current transcript and read
   // the wrong conversation. The path is missing only for a session cleared
   // before the indexer saw its file, and only until the indexer does.
-  const readsTranscriptFile = provider === 'claude' || provider === 'codex';
+  const readsTranscriptFile = provider === 'claude' || provider === 'codex' || provider === 'antigravity';
   const full = readsTranscriptFile && !segment.jsonlPath
     ? null
     : await sessionHistoryCache.getFullHistory({
@@ -496,7 +496,7 @@ export const sessionsService = {
     sessionId: string,
     options: { upToAnchorId?: string; title?: string } = {},
   ): Promise<CreateAppSessionResult> {
-    const source = sessionsDb.getSessionById(sessionId);
+    let source = sessionsDb.getSessionById(sessionId);
     if (!source) {
       throw new AppError(`Session "${sessionId}" was not found.`, {
         code: 'SESSION_NOT_FOUND',
@@ -505,12 +505,20 @@ export const sessionsService = {
     }
 
     const provider = source.provider as LLMProvider;
-    const fork = providerRegistry.resolveProvider(provider).fork;
+    const resolvedProvider = providerRegistry.resolveProvider(provider);
+    const fork = resolvedProvider.fork;
     if (!fork) {
       throw new AppError(`Sessions cannot be forked for provider "${provider}".`, {
         code: 'FORK_NOT_SUPPORTED',
         statusCode: 409,
       });
+    }
+
+    // Backfill transcript path when a run recorded provider_session_id before
+    // the session synchronizer indexed it (for example a freshly finished turn).
+    if (source.provider_session_id && !source.jsonl_path) {
+      await resolvedProvider.sessionSynchronizer.synchronize(new Date(source.created_at)).catch(() => 0);
+      source = sessionsDb.getSessionById(sessionId) ?? source;
     }
 
     // A session that has never run has no transcript to copy, so there is

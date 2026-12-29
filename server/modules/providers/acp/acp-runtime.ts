@@ -4,13 +4,23 @@
  */
 import type { ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { appendFile, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 import spawn from 'cross-spawn';
 
 import type { IProviderRuntime } from '@/shared/interfaces.js';
+import {
+  appendFilesInputTag,
+  isAllowedImageSourcePath,
+  normalizeAttachmentDescriptors,
+  normalizeImageDescriptors,
+  resolveImageAbsolutePath,
+  resolveImageMediaType,
+  type ChatAttachmentDescriptor,
+} from '@/shared/image-attachments.js';
 import type {
   AnyRecord,
   LLMProvider,
@@ -66,11 +76,16 @@ type Approval = {
   resolve(decision: ProviderPermissionDecision): void;
 };
 
+type AcpSteerOptions = {
+  images?: unknown;
+  files?: unknown;
+};
+
 type ActiveRun = {
   client: AcpJsonRpcClient;
   providerSessionId: string | null;
   cancel(): void;
-  steer?(command: string, messageId: string): Promise<boolean>;
+  steer?(command: string, messageId: string, options?: AcpSteerOptions): Promise<boolean>;
 };
 
 const pendingApprovals = new Map<string, Approval>();
@@ -265,9 +280,11 @@ export function createAcpRuntime(preset: AcpProviderPreset): IProviderRuntime {
       const cwd = String(options.cwd ?? options.projectPath ?? process.cwd());
       const appSessionId = String(options.sessionId ?? '');
       const runId = randomUUID();
-      const resumeSessionId = options.providerSessionId
-        ? String(options.providerSessionId)
-        : context.resolveProviderSessionId(options.sessionId as string | undefined) ?? '';
+      const resumeSessionId = options.resumeFromScratch
+        ? ''
+        : (options.providerSessionId
+          ? String(options.providerSessionId)
+          : context.resolveProviderSessionId(options.sessionId as string | undefined) ?? '');
       const child = (preset.spawnProcess ?? spawn)(preset.command(), preset.args, {
         cwd,
         env: process.env,
@@ -461,13 +478,23 @@ export function createAcpRuntime(preset: AcpProviderPreset): IProviderRuntime {
         await send(createNormalizedMessage({
           kind: 'session_created', newSessionId: sessionId, sessionId, provider,
         }));
+        const initialPrompt = await buildAcpPromptBlocks(command, {
+          images: options.images,
+          files: options.files,
+        }, cwd);
         await persist(sessionId, createNormalizedMessage({
-          kind: 'text', role: 'user', content: command, sessionId, provider,
+          kind: 'text',
+          role: 'user',
+          content: command,
+          ...(initialPrompt.images.length > 0 ? { images: initialPrompt.images } : {}),
+          ...(initialPrompt.files.length > 0 ? { files: initialPrompt.files } : {}),
+          sessionId,
+          provider,
         }));
 
-        const trackPrompt = (promptText: string): Promise<void> => {
+        const trackPrompt = (promptBlocks: AcpPromptBlock[]): Promise<void> => {
           const promptPromise = client.call('session/prompt', {
-            sessionId, prompt: [{ type: 'text', text: promptText }],
+            sessionId, prompt: promptBlocks,
           }, 30 * 60 * 1000).then((raw) => {
             const promptUsage = record(record(raw).usage);
             if (Object.keys(promptUsage).length > 0) {
@@ -483,10 +510,14 @@ export function createAcpRuntime(preset: AcpProviderPreset): IProviderRuntime {
         };
 
         if (preset.supportsSteering) {
-          active.steer = async (steerCommand, messageId) => {
+          active.steer = async (steerCommand, messageId, steerOptions) => {
             if (aborted || failed || !canSteer || !active.providerSessionId) return false;
-            if (!steerCommand.trim()) return false;
-            trackPrompt(steerCommand);
+            const steerPrompt = await buildAcpPromptBlocks(steerCommand, steerOptions ?? {}, cwd);
+            if (!steerCommand.trim() && steerPrompt.images.length === 0 && steerPrompt.files.length === 0) {
+              return false;
+            }
+            if (aborted || failed || !canSteer || !active.providerSessionId) return false;
+            trackPrompt(steerPrompt.blocks);
             if (sawBackgroundWork) {
               sawBackgroundWork = false;
               continuationReplyEnded = false;
@@ -497,6 +528,8 @@ export function createAcpRuntime(preset: AcpProviderPreset): IProviderRuntime {
               kind: 'text',
               role: 'user',
               content: steerCommand,
+              ...(steerPrompt.images.length > 0 ? { images: steerPrompt.images } : {}),
+              ...(steerPrompt.files.length > 0 ? { files: steerPrompt.files } : {}),
               sessionId: appSessionId || active.providerSessionId,
               provider,
             }));
@@ -538,7 +571,7 @@ export function createAcpRuntime(preset: AcpProviderPreset): IProviderRuntime {
           await setConfigOption(client, sessionId, activeConfigOptions, 'thought_level', config.effort);
         }
         canSteer = preset.supportsSteering === true;
-        trackPrompt(command);
+        trackPrompt(initialPrompt.blocks);
         while (true) {
           while (inFlightPrompts.size > 0 && !aborted && !asyncError && !processExitError) {
             await Promise.allSettled([...inFlightPrompts]);
@@ -629,7 +662,10 @@ export function createAcpRuntime(preset: AcpProviderPreset): IProviderRuntime {
         const messageId = typeof options?.messageId === 'string' && options.messageId.trim()
           ? options.messageId.trim()
           : randomUUID();
-        return active.steer(command, messageId);
+        return active.steer(command, messageId, {
+          images: options?.images,
+          files: options?.files,
+        });
       },
     } : {}),
   };
@@ -715,6 +751,118 @@ async function waitForPostSettleContinuation(
     const finalError = getError();
     if (finalError) throw finalError;
     throw new Error('ACP post-settle continuation timed out');
+  }
+}
+
+export type AcpPromptBlock =
+  | { type: 'text'; text: string }
+  | { type: 'image'; data: string; mimeType: string }
+  | { type: 'resource'; resource: { uri: string; mimeType?: string; text: string } }
+  | { type: 'resource_link'; uri: string; name: string; mimeType?: string };
+
+const MAX_EMBEDDED_RESOURCE_BYTES = 256 * 1024;
+
+export async function buildAcpPromptBlocks(
+  command: string,
+  options: { images?: unknown; files?: unknown },
+  cwd?: string,
+): Promise<{
+  blocks: AcpPromptBlock[];
+  images: ChatAttachmentDescriptor[];
+  files: ChatAttachmentDescriptor[];
+}> {
+  const images = normalizeImageDescriptors(options.images);
+  const files = normalizeAttachmentDescriptors(options.files);
+  const promptText = appendFilesInputTag(command, files);
+  const blocks: AcpPromptBlock[] = [{ type: 'text', text: promptText }];
+
+  for (const descriptor of images) {
+    const mimeType = resolveImageMediaType(descriptor) ?? 'image/png';
+    if (!mimeType.startsWith('image/')) continue;
+    const resolvedPath = resolveImageAbsolutePath(cwd, descriptor.path);
+    if (!isAllowedImageSourcePath(resolvedPath, cwd)) continue;
+    try {
+      const canonicalPath = await realpath(resolvedPath);
+      if (!isAllowedImageSourcePath(canonicalPath, cwd)) continue;
+      const bytes = await readFile(canonicalPath);
+      blocks.push({ type: 'image', data: bytes.toString('base64'), mimeType });
+    } catch {
+      // Skip unreadable attachment paths so the text prompt still goes through.
+    }
+  }
+
+  for (const descriptor of files) {
+    const resolvedPath = resolveImageAbsolutePath(cwd, descriptor.path);
+    if (!isAllowedImageSourcePath(resolvedPath, cwd)) continue;
+    try {
+      const canonicalPath = await realpath(resolvedPath);
+      if (!isAllowedImageSourcePath(canonicalPath, cwd)) continue;
+      const bytes = await readFile(canonicalPath);
+      const isBinary = bytes.includes(0) || bytes.length > MAX_EMBEDDED_RESOURCE_BYTES;
+      const uri = pathToFileURL(canonicalPath).href;
+      if (!isBinary) {
+        blocks.push({
+          type: 'resource',
+          resource: {
+            uri,
+            mimeType: descriptor.mimeType || 'text/plain',
+            text: bytes.toString('utf8'),
+          },
+        });
+      } else {
+        blocks.push({
+          type: 'resource_link',
+          uri,
+          name: descriptor.name || path.basename(canonicalPath),
+          ...(descriptor.mimeType ? { mimeType: descriptor.mimeType } : {}),
+        });
+      }
+    } catch {
+      // Skip unreadable attachment paths; <files_input> still carries the reference.
+    }
+  }
+
+  return { blocks, images, files };
+}
+
+/**
+ * Forks an ACP session at its current tip by spawning a short-lived ACP child
+ * and calling `session/fork`. Resolves with the newly created provider session ID.
+ */
+export async function forkAcpSession(
+  preset: AcpProviderPreset,
+  input: { sessionId: string; cwd: string },
+): Promise<string> {
+  await preset.assertAvailable?.();
+  const cwd = path.resolve(input.cwd || process.cwd());
+  const child = (preset.spawnProcess ?? spawn)(preset.command(), preset.args, {
+    cwd,
+    env: process.env,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  let stderrTail = '';
+  child.stderr?.on('data', (chunk) => {
+    stderrTail = `${stderrTail}${String(chunk)}`.slice(-2000);
+  });
+  const client = new AcpJsonRpcClient(child);
+  try {
+    await client.call('initialize', {
+      protocolVersion: 1,
+      clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+      clientInfo: { name: 'CloudCLI', version: process.env.npm_package_version ?? '0.0.0' },
+    }, 30_000);
+    const result = await client.call('session/fork', {
+      sessionId: input.sessionId,
+      cwd,
+    }, 30_000) as AcpSessionResult | null;
+    const forkedSessionId = typeof result?.sessionId === 'string' ? result.sessionId.trim() : '';
+    if (!forkedSessionId) {
+      throw new Error(stderrTail.trim() || 'ACP session/fork returned no sessionId');
+    }
+    return forkedSessionId;
+  } finally {
+    client.close();
+    if (!child.killed) child.kill();
   }
 }
 

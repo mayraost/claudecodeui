@@ -249,7 +249,7 @@ type AcpTokenUsageScan = {
 };
 
 /** Combines ACP's latest context snapshot with its latest billable turn. */
-function scanAcpTokenUsage(fileContent: string): AcpTokenUsageScan {
+export function scanAcpTokenUsage(fileContent: string): AcpTokenUsageScan {
   let contextBudget: AnyRecord | null = null;
   let billableBudget: AnyRecord | null = null;
 
